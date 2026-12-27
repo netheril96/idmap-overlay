@@ -1,16 +1,16 @@
 # idmap-overlay
 
-Native kernel `overlayfs` + `MOUNT_ATTR_IDMAP` helper for rootless Podman (`--userns=keep-id`, `--userns=keep-id:uid=...,gid=...`, `--userns=auto`) on Linux 6.12+ without `fuse-overlayfs` and without `chown`ing duplicate image layers.
+Native kernel `overlayfs` + `MOUNT_ATTR_IDMAP` helper for rootless Podman (`--userns=keep-id`, `--userns=keep-id:uid=...,gid=...`, and default rootless mode) on Linux 6.12+ without `fuse-overlayfs` and without `chown`ing duplicate image layers.
 
 ## Why This Exists
 
-Rootless Podman falls back to copying and `chown`ing entire image layers whenever `--userns=keep-id` or `--userns=auto` is used with native kernel `overlayfs`, because the Linux kernel requires `CAP_SYS_ADMIN` in the backing filesystem's `sb->s_user_ns` (`init_user_ns` for host XFS/ext4/btrfs) to attach an ID-mapped mount (`MOUNT_ATTR_IDMAP`). A `setuid` binary cannot bridge this gap because Podman executes `mount_program` inside an unprivileged user namespace.
+Rootless Podman falls back to copying and `chown`ing entire image layers whenever `--userns=keep-id` is used with native kernel `overlayfs`, because the Linux kernel requires `CAP_SYS_ADMIN` in the backing filesystem's `sb->s_user_ns` (`init_user_ns` for host XFS/ext4/btrfs) to attach an ID-mapped mount (`MOUNT_ATTR_IDMAP`). A `setuid` binary cannot bridge this gap because Podman executes `mount_program` inside an unprivileged user namespace.
 
 `idmap-overlay` solves this cleanly with two tiny Rust binaries:
 
 - **`idmap-overlay-client`** (configured as Podman's `mount_program`):
   - **Zero-IPC fast path** for default rootless containers (no `uidmapping`/`gidmapping`): mounts native kernel `overlayfs` directly via `fsopen`/`fsconfig`/`fsmount`/`move_mount` without contacting the daemon.
-  - **Idmapped path** for `--userns=keep-id` / `--userns=auto`: canonicalizes Podman's `l/<SHORTID>` symlinks, opens layer directory FDs, requests a detached idmapped `overlayfs` mount FD from `idmap-overlayd` over `AF_UNIX` `SOCK_SEQPACKET`, and attaches it via `move_mount`.
+  - **Idmapped path** for `--userns=keep-id` / `--userns=keep-id:uid=...,gid=...`: canonicalizes Podman's `l/<SHORTID>` symlinks, opens layer directory FDs, requests a detached idmapped `overlayfs` mount FD from `idmap-overlayd` over `AF_UNIX` `SOCK_SEQPACKET`, and attaches it via `move_mount`.
   - **Lazy one-time AUFS whiteout normalization**: converts Podman's AUFS `.wh.<name>` / `.wh..wh..opq` lower-layer whiteouts to native kernel `char 0,0` nodes and `user.overlay.opaque="y"` xattrs once per layer, caching completion in `user.idmap-overlay.wh-v1="1"`.
 - **`idmap-overlayd`** (privileged systemd socket-activated daemon):
   - Authenticates each peer via `SO_PEERCRED` + `SO_PEERPIDFD`, verifies every layer FD is owned by UIDs/GIDs authorized in `/etc/subuid` & `/etc/subgid` under `--allow-root`, composes a strictly bounded throwaway mapping user namespace (`U_map`), attaches `MOUNT_ATTR_IDMAP`, drops irreversibly into the peer's pause user namespace (`U1`) inside a disposable forked worker, mounts native kernel `overlayfs` (`userxattr`), and returns only the detached `ovl_mntfd` over `SCM_RIGHTS`.
@@ -104,6 +104,15 @@ sudo ./scripts/root_smoke_test.sh <username> [storage-base-dir]
 # Or test against the live systemd socket-activated daemon:
 sudo IDMAP_OVERLAY_SOCKET=/run/idmap-overlayd.sock ./scripts/root_smoke_test.sh <username> [storage-base-dir]
 ```
+
+## Known Limitations & Scope
+
+- **Idmapped bind mounts (`-v /host/path:/ctr/path:idmap`) are not solved**: `idmap-overlay` only mounts the container's `overlayfs` rootfs via `containers/storage`'s `mount_program` hook. Bind-mount `:idmap` is executed by the OCI runtime (`crun`), which still hits the kernel's rootless `EPERM` gate on host filesystems. In practice, `--userns=keep-id` / `--userns=keep-id:uid=X,gid=Y` already aligns your host UID with the container user for plain `-v` bind mounts (and default rootless mode maps your host UID to container `0`), so `:idmap` is only missed if you need two different container-UID views of the same host UID inside one container.
+- **`--userns=auto` and custom `--uidmap`/`--gidmap` that exclude host UID (pause UID `0`)**: Although `idmap-overlayd` itself mounts such mappings RW via `PR_SET_KEEPCAPS`, Podman's `libpod` (`makePlatformMtabLink` / rootfs setup) creates `/etc` and `/etc/mtab` as pause UID `0` *before* calling `fchownat` to container root. Because kernel `MOUNT_ATTR_IDMAP` is strictly bijective and pause UID `0` is absent from `U_map`'s codomain, those setup syscalls fail with `EOVERFLOW` (`value too large for defined data type`). `--userns=keep-id`, `--userns=keep-id:uid=X,gid=Y`, and default rootless mode always include or bypass pause UID `0` and are unaffected.
+- **Custom `--root` paths outside `--allow-root`**: Idmapped mounts whose storage lies outside the daemon's configured `--allow-root` prefixes (e.g. `podman --root /tmp/...`) are rejected with `EPERM` (and systemd's `PrivateTmp=yes` isolates `/tmp`). Add extra `--allow-root` flags (and `PrivateTmp=no` for `/tmp`) in a systemd drop-in if needed.
+- **Shared / read-only `additionalimagestores`**: Root-owned or cross-filesystem (`st_dev`) additional image stores are rejected fail-closed (`EPERM`), since `idmap-overlayd` requires all layers to live on one filesystem under `--allow-root` and be owned by the caller's authorized UID/subuid range.
+- **Unsupported `overlay` mount options & SELinux `context=`**: `idmap-overlay-client` fails closed (exit `2`) on `metacopy=on`, `force_mask` (`xattr_permissions=2`), `use_composefs`, or SELinux `context=` labels. AppArmor hosts (Debian/Ubuntu) do not pass `context=`; SELinux-enforcing hosts require `--security-opt label=disable` unless `context=` pass-through is added.
+- **Layer, extent, and path limits**: Maximum `128` lower layers (`MAX_LOWERS`), maximum `340` userns map extents (Linux kernel limit), and fail-closed rejection of `,` or `:` inside `graphroot` paths.
 
 ## Documentation
 
