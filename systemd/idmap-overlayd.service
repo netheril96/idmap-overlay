@@ -1,0 +1,48 @@
+[Unit]
+Description=idmap-overlayd Rootless Idmapped OverlayFS Helper Daemon
+Documentation=file:///usr/local/share/doc/idmap-overlay/ARCHITECTURE.md
+Requires=idmap-overlayd.socket
+After=idmap-overlayd.socket
+
+[Service]
+Type=simple
+# To authorize additional storage roots (e.g. /ext/home or /var/home), add a systemd drop-in:
+#   sudo systemctl edit idmap-overlayd.service
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/local/bin/idmap-overlayd --priv-mp /run/idmap-overlayd/mp --allow-root /home --allow-root /ext/home
+ExecStart=/usr/local/bin/idmap-overlayd --priv-mp /run/idmap-overlayd/mp --allow-root /home
+
+# /run/idmap-overlayd and /run/idmap-overlayd/mp MUST retain world traversal bits (0755 / 0111)
+# so workers can traverse --priv-mp after dropping irreversibly into the peer's pause userns (U1).
+RuntimeDirectory=idmap-overlayd idmap-overlayd/mp
+RuntimeDirectoryMode=0755
+UMask=0022
+
+# Minimal root capability set required for MOUNT_ATTR_IDMAP, /proc/<pid>/ns/user inspection,
+# throwaway U_map uid/gid_map programming, and traversing 0700 user storage directories.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+
+# Safe kernel/process hardening compatible with CAP_SYS_ADMIN + unshare(CLONE_NEWUSER|CLONE_NEWNS)
+# + setns() + --allow-root. Do NOT enable ProtectHome=yes, ProtectSystem=strict, PrivateUsers=yes,
+# or RestrictNamespaces=yes here — those hide --allow-root paths or block namespace transitions.
+# PrivateTmp=yes gives the daemon its own isolated /tmp mount namespace; if an operator adds
+# --allow-root /tmp in a drop-in, they must also set PrivateTmp=no so host /tmp is visible.
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+KillMode=mixed
+TimeoutStopSec=5s
+Restart=on-failure
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target

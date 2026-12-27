@@ -1,0 +1,245 @@
+# idmap-overlay Architecture
+
+This document is the technical reference for `idmap-overlay`: why rootless Podman cannot natively attach `MOUNT_ATTR_IDMAP` mounts on Linux 6.12, how the `A_setns` + `PR_SET_KEEPCAPS` worker pipeline constructs an unprivileged `U1`-owned kernel `overlayfs` over a root-created idmapped backing tree, how AUFS-to-native whiteout normalization bridges `containers/storage`, and how the supervisor, protocol, and Rust crate boundaries enforce security invariants.
+
+---
+
+## 1. Problem Statement
+
+### Why Rootless Podman Falls Back to `chown`
+
+When running rootless Podman with `--userns=keep-id`, `--userns=keep-id:uid=...,gid=...`, or `--userns=auto`, container UIDs/GIDs differ from the UIDs/GIDs stored on disk in `<graphroot>/overlay/<layer>/diff`.
+
+Ideally, `overlayfs` would mount those layers through an ID-mapped mount (`mount_setattr(MOUNT_ATTR_IDMAP)`), shifting ownership in the VFS at zero disk and I/O cost. However, on Linux 6.12, `mount_setattr(MOUNT_ATTR_IDMAP)` requires **`CAP_SYS_ADMIN` in the backing filesystem's `sb->s_user_ns`** (`fs/namespace.c: can_idmap_mount()`). For host filesystems (`xfs`, `ext4`, `btrfs`), `sb->s_user_ns` is always `init_user_ns`.
+
+Because rootless Podman runs inside an unprivileged pause user namespace (`U1`) that lacks `CAP_SYS_ADMIN` in `init_user_ns`, native `MOUNT_ATTR_IDMAP` returns `EPERM`. Podman therefore either:
+1. Copies and recursively `chown`s every image layer into a duplicate directory tree (slow and doubles disk usage), or
+2. Delegates to `fuse-overlayfs`, paying FUSE user/kernel context-switch overhead on every filesystem operation.
+
+### Why a `setuid` Helper Cannot Work
+
+Podman executes `mount_program` **inside the pause user namespace `U1`**. Even if a helper binary on disk carries the `setuid-root` bit, executing it inside a non-initial user namespace cannot grant capabilities in `init_user_ns` (and `PR_SET_NO_NEW_PRIVS` / userns boundaries block escalation). A separate host-privileged daemon (`idmap-overlayd`) communicating over an `AF_UNIX` `SOCK_SEQPACKET` socket is therefore required to perform the `init_user_ns` `open_tree` + `mount_setattr(MOUNT_ATTR_IDMAP)` step on behalf of authenticated rootless peers.
+
+---
+
+## 2. Podman 5.4.2 `mount_program` & Unmount Contract
+
+Configured in `~/.config/containers/storage.conf`:
+
+```toml
+[storage.options.overlay]
+mount_program = "/usr/local/bin/idmap-overlay-client"
+```
+
+### Namespace Topology
+
+Rootless Podman creates two nested unprivileged user namespaces on top of `init_user_ns` (`U0`):
+
+1. **Pause user namespace (`U1`, `podman unshare`)**:
+   - Maps pause UID/GID `0` to the invoking host user (`primary_uid`, `primary_gid`), and pause `1..65535` to the user's `/etc/subuid` and `/etc/subgid` ranges.
+   - `containers/storage` extracts image layers inside `U1` and invokes `mount_program` inside `U1` (typically as pause `euid=0`, `egid=0`, with `cwd = <graphroot>/overlay`).
+2. **Container user namespace (`U2`)**:
+   - Created by the OCI runtime (`crun`/`runc`) as a child of `U1` (or mapped from `U1` IDs) with `--userns=keep-id` or `--userns=auto` mappings.
+
+### Exact CLI & Option Contract (`crates/core/src/options.rs`)
+
+- **Version probe**: `podman info` invokes `idmap-overlay-client --version`. Exiting `0` causes Podman to report `"Supports shifting": "true"`.
+- **Mount invocation**: `idmap-overlay-client -o <comma-separated-options> <target>`:
+  - `lowerdir=p1:p2:...` (1 to `MAX_LOWERS = 128` colon-separated paths; Podman typically passes relative symlinks `l/<SHORTID>` resolved relative to `cwd = <graphroot>/overlay`).
+  - `upperdir=<path>` and `workdir=<path>` (must appear together; mutually exclusive with `ro`).
+  - `ro` (read-only mount; Podman passes two lowerdirs `<id>/diff:<id>/empty` for single-layer RO mounts because kernel `overlayfs` requires at least 2 lowerdirs when `upperdir` is absent).
+  - `volatile` (only valid with `upperdir`/`workdir`).
+  - `uidmapping=[:]<ctr>:<pause>:<len>[:...]` and/or `gidmapping=[:]<ctr>:<pause>:<len>[:...]`:
+    - Note Podman's verbatim leading `:` quirk (e.g. `uidmapping=:0:1:1001:1001:0:1:1002:1002:64533`), handled explicitly by `parse_podman_mapping`.
+    - Up to `MAX_USERNS_EXTENTS = 340` extents per axis.
+    - When **neither** `uidmapping` nor `gidmapping` is present (`MappingMode::Direct`), `idmap-overlay-client` takes the **zero-IPC direct fast path** (`src/client/direct.rs`), mounting native kernel `overlayfs` directly inside `U1` without contacting `idmap-overlayd`.
+    - Unsupported options (`context=`, `metacopy=`, `index=`, escaped separators `\,`/`\:`, duplicate keys, etc.) fail closed with exit code `2`.
+
+### Why `fusermount3 -u` Unmounts Native Kernel `overlayfs` Cleanly
+
+When `mount_program` is set, `containers/storage` unmounts `<container>/merged` by invoking `fusermount3 -u` inside `U1`. Inside `U1`, `euid == 0` owns `U1`'s mount namespace (`M1`). `fusermount3 -u` executes `umount2(target, UMOUNT_NOFOLLOW)` inside `M1`, which succeeds cleanly on a native kernel `overlayfs` mount attached to `M1` without needing `fusermount3`'s setuid privilege or FUSE involvement.
+
+---
+
+## 3. UID/GID Domain Model & Composition Math
+
+All ID math lives in the `#![forbid(unsafe_code)]` crate `crates/core` (`ids.rs`, `proc_map.rs`, `subid.rs`, `compose.rs`) using zero-cost domain newtypes (`HostUid`/`HostGid`, `PauseUid`/`PauseGid`, `ContainerUid`/`ContainerGid`) and axis-typed traits (`IdDomain<Axis = UidAxis|GidAxis>`) so UIDs, GIDs, host IDs, pause IDs, and container IDs cannot be mixed at compile time.
+
+### Functions & Composition
+
+For each axis (UID and GID independently):
+
+- **$f_P: \text{Pause} \to \text{Host}$** — parsed from `/proc/<peer_pid>/{uid_map,gid_map}` (the peer's `U1` mapping).
+- **$g: \text{Container} \to \text{Pause}$** — parsed from Podman's `uidmapping=` / `gidmapping=` option.
+  - If an axis is omitted while the other is present (single-axis idmap), `compose_idmap` handles `req_maps.is_empty()` by composing the identity map over the domain of $f_P$.
+- **$A \subseteq \text{Host} \setminus \{0\}$** — the host IDs authorized for this peer:
+  - Always includes the peer's own `(cred.uid, cred.gid)` (provided `cred.uid != 0`), plus all ranges from `/etc/subuid` and `/etc/subgid` matching `cred.uid` (by numeric UID or `getpwuid_r(cred.uid)` username).
+  - **Important**: `/etc/subgid` is keyed by **`cred.uid`** (the user's identity), never by `cred.gid`, matching `shadow-utils` / `newgidmap(1)`.
+  - **Host ID `0` is unconditionally stripped and forbidden** on both mapped and identity axes.
+
+### Mapping Direction in `U_map`
+
+On disk, a file extracted for container ID $I$ was written by `containers/storage` inside `U1` as pause ID $I$, so its real host inode UID/GID is **$f_P(I)$**.
+
+When the container runs inside `U2`, `U2` maps container ID $I \mapsto$ pause ID $g(I)$ (which corresponds to host ID **$f_P(g(I))$**). Therefore, `overlayfs` inside `U1` must observe that on-disk file as pause ID **$g(I)$** so that `U2` observes it as container ID $I$.
+
+For a `MOUNT_ATTR_IDMAP` mount whose backing filesystem lives in `init_user_ns`, `U_map`'s `/proc/<pid>/{uid,gid}_map` entries have the form `<inside> <outside> <len>`:
+
+- **`inside` = $f_P(I)$** (the on-disk host ID stored in the backing inode)
+- **`outside` = $f_P(g(I))$** (the target host ID corresponding to pause ID $g(I)$ expected by `U1`/`U2`)
+
+Under Linux VFS idmapping (`fs/mnt_idmapping.c`):
+- **Reads (`make_vfsuid` — `inside -> outside`)**: an on-disk inode with host ID $f_P(I)$ is translated to `vfsuid` $f_P(g(I))$, which `U1` sees as pause ID $g(I)$ and `U2` sees as container ID $I$.
+- **Writes, copy-ups, and whiteouts (`from_vfsuid` — `outside -> inside`)**: a caller with container ID $I$ in `U2` carries pause ID $g(I)$ in `U1` (host `kuid` $f_P(g(I))$), which `U_map` reverse-maps to on-disk host ID $f_P(I)$.
+- **Unmapped on-disk IDs** (such as a stray host UID `0` file): have no matching `inside` extent in `U_map`, so reads report `65534` (`nobody` / `INVALID_VFSUID`) and writes fail with `EACCES`/`EOVERFLOW`.
+
+Every composed extent `(inside = f_P(I), outside = f_P(g(I)), len)` must satisfy:
+1. Both `inside` and `outside` ranges are strictly contained in $A$ (authorized host IDs, never `0`).
+2. Strictly bijective (disjoint on both `inside` and `outside`).
+3. Sorted by `inside` and coalesced where adjacent (`inside1 + len1 == inside2 && outside1 + len1 == outside2`).
+4. Final coalesced extent count `<= MAX_USERNS_EXTENTS` (`340`, matching the Linux kernel limit).
+
+### Concrete Example (`--userns=keep-id` for user `1001`, subuid `165536..231070`)
+
+| Container ID $I$ | On-disk host ID $f_P(I)$ (`inside`) | Pause ID $g(I)$ | Target host ID $f_P(g(I))$ (`outside`) | Result in `U2` |
+|---|---|---|---|---|
+| `0` (container root) | `1001` | `1` | `165536` | `0` |
+| `1..1000` | `165536..166535` | `2..1001` | `165537..166536` | `1..1000` |
+| `1001` (keep-id user) | `166536` | `0` | `1001` | `1001` |
+| `1002..65534` | `166537..231069` | `1002..65534` | `166537..231069` | `1002..65534` |
+
+### Choosing Worker Pause Credentials (`choose_worker_pause_id`)
+
+Before calling `fsopen("overlay")`, the worker adopts `(worker_uid, worker_gid)` in `U1` (`crates/core/src/compose.rs: choose_worker_pause_id`):
+- **When `req_maps` is non-empty (mapped axis)**: prefers `g(0)` (container root's pause ID), falling back to `req_maps[0].pause_start()` if container `0` is unmapped (never pause `0`), and verifies the chosen pause ID is mapped in `peer_map`.
+  - Why: `overlayfs` creates `work/work` and `char 0,0` whiteouts using `ofs->creator_cred` (`worker_uid`/`worker_gid`). Setting `worker_uid = g(0)` ensures `U_map` reverse-maps `f_P(g(0)) -> f_P(0)` (the user's primary host UID), and works cleanly for `--userns=auto` where pause ID `0` is completely excluded from `U_map`.
+- **When `req_maps` is empty (omitted identity axis)**: prefers pause ID `0` if mapped in `peer_map`, falling back to `peer_map.first_inside()`.
+
+---
+
+## 4. Linux 6.12 `A_setns` + `PR_SET_KEEPCAPS` Syscall Sequence
+
+Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap-overlay/src/backend/priv_mount_612.rs`:
+
+### Phase A — Validation & Idmap Attachment (in `init_user_ns`, forked disposable worker)
+
+1. Set `SO_RCVTIMEO` / `SO_SNDTIMEO` (`--io-timeout-ms`, default `5000 ms`) on the accepted client socket `cfd`.
+2. Receive `MountRequestWire` + `SCM_RIGHTS` layer FDs via `recv_with_fds` (`RECV_FD_SLOTS = 253`, `MSG_CMSG_CLOEXEC`, rejecting `MSG_TRUNC`, `MSG_CTRUNC`, and excess FDs with zero FD leaks).
+3. Authenticate peer via `SO_PEERCRED` + `SO_PEERPIDFD`:
+   - Reject `cred.uid == 0` (`EPERM`).
+   - Bracket reading `/proc/<pid>/{uid_map,gid_map}` and opening `/proc/<pid>/ns/user` (`O_RDONLY | O_CLOEXEC`) with `pidfd_is_alive(&pidfd)` checks **before and after** to eliminate PID-reuse races.
+   - Parse `/etc/subuid` and `/etc/subgid` (keyed by `cred.uid` + optional `getpwuid_r(cred.uid)` username), compose `U_map` UID & GID maps, and compute `WorkerPauseCreds { uid, gid }`.
+4. Validate every received layer FD:
+   - `fstat(fd)`: must be `S_ISDIR`, `st_nlink > 0`, same `st_dev` across all layer FDs, and `(st_uid, st_gid) ∈ allowed`.
+   - Resolve `/proc/self/fd/<fd>` via `readlink`, reject unlinked/deleted (`st_nlink == 0` or trailing `" (deleted)"`).
+   - Compute `common_base = compute_common_ancestor(&paths)` and match against canonicalized `--allow-root` entries (`match_allow_root`).
+   - Re-open `base_fd = openat2_dir_beneath(&allow_root_fd, &rel_base, false)` (`O_PATH | O_DIRECTORY | O_CLOEXEC`, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and verify `fstat(&base_fd)` (`S_ISDIR`, `st_nlink > 0`, `st_dev == common_dev`, `(st_uid, st_gid) ∈ allowed`).
+   - For each layer path, re-open `check_fd = openat2_dir_beneath(&base_fd, &rel, true)` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) and verify `(check_st.st_dev, check_st.st_ino) == (recv_st.st_dev, recv_st.st_ino)`.
+5. Create throwaway `U_map` via `create_mapping_userns` (`fork()` helper with `PR_SET_PDEATHSIG(SIGKILL)` + `getppid()` check + `unshare(CLONE_NEWUSER)` + pipe handshake; parent writes `/proc/<helper>/{uid,gid}_map`, opens `/proc/<helper>/ns/user`, closes pipe, reaps helper).
+6. Create detached idmapped tree directly from `base_fd`:
+   - `idmap_tfd = open_tree(&base_fd, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH)`
+   - `mount_setattr_idmap(&idmap_tfd, "", AT_EMPTY_PATH, MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV, &umap_fd)`
+   - Drop `umap_fd`, `base_fd`, `pidfd`, all `allow_root_fds`, and all `recv_fds` **before** calling `LayerConfigBackend::configure_and_mount`.
+
+### Phase B — `PrivMount612::configure_and_mount` (Irreversible Drop into `U1` + `overlayfs`)
+
+1. **`unshare(CLONE_NEWNS)` + `mount("/", MS_REC | MS_PRIVATE)`**:
+   - Isolates the worker's mount table from host `shared` mount propagation (e.g., `shared:157` under systemd) so attaching `idmap_tfd` onto `--priv-mp` is invisible to the rest of the system.
+2. **`move_mount(&idmap_tfd, "", AT_FDCWD, priv_mp, MOVE_MOUNT_F_EMPTY_PATH)` + drop `idmap_tfd`**:
+   - Required on Linux 6.12 because `overlayfs` does not yet support `FSCONFIG_SET_FD` (calling `FSCONFIG_SET_FD` on `lowerdir+` / `upperdir` / `workdir` returns `EINVAL`; `FSCONFIG_SET_STRING` requires paths reachable in the mount table).
+3. **Irreversible transition into `U1` (`peer_uns_fd`)**:
+   - `chdir("/")` (releases any host CWD reference).
+   - `prctl(PR_SET_DUMPABLE, 0)` (prevents `ptrace` attachment by the peer once we share `U1`).
+   - `setgroups(0, NULL)` (drops host supplementary groups).
+   - `setns(peer_uns_fd, CLONE_NEWUSER)` + drop `peer_uns_fd` (grants full permitted/effective capabilities **within `U1` only** while permanently shedding all `init_user_ns` capabilities).
+   - `prctl(PR_SET_KEEPCAPS, 1)` -> `setresgid(worker_gid)` -> `setresuid(worker_uid)`:
+     - Retains `U1` permitted capabilities across switching to non-zero `worker_uid` (critical for `--userns=keep-id` where `worker_uid = g(0) = 1` and `--userns=auto` where `worker_uid = g(0) = 1000`).
+   - `prctl(PR_SET_DUMPABLE, 0)` (re-applied because `setresuid` can reset dumpability).
+   - `capset`: copy `permitted` -> `effective` inside `U1` (so `fsopen("overlay")` and `overlayfs` `ofs->creator_cred` have `U1`-scoped `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_MKNOD`!).
+   - `prctl(PR_SET_KEEPCAPS, 0)` (clears `SECURE_KEEP_CAPS` before `fsopen` so `ofs->creator_cred` is clean).
+   - **Second `unshare(CLONE_NEWNS)` inside `U1`**:
+     - Essential! `fsopen("overlay")` + `fsmount()` requires `current->nsproxy->mnt_ns->user_ns == current_user_ns()` (`U1`). Without this second `unshare(CLONE_NEWNS)`, the mount namespace is still owned by `init_user_ns` and `overlayfs` fails or degrades to `EROFS`.
+4. **Instantiate `overlayfs` (`sb->s_user_ns == U1`)**:
+   - `fsopen("overlay", FSOPEN_CLOEXEC)`
+   - `fsconfig_set_string("lowerdir+", priv_mp.join(rel))` for each lowerdir (plus `"upperdir"`, `"workdir"`, optional `"volatile"` for `ReadWrite`).
+   - `fsconfig_set_flag("userxattr")` — **mandatory** because `trusted.overlay.*` xattrs require `init_user_ns` `CAP_SYS_ADMIN`; `userxattr` uses `user.overlay.*` xattrs, which work unprivileged inside `U1`.
+   - `fsconfig_create()` — creates the `overlayfs` superblock with `sb->s_user_ns == U1` and `ofs->creator_cred` at `(worker_uid, worker_gid)` in `U1`. (If mounted in `init_user_ns`, `overlayfs` cannot reconcile `init_user_ns` `ofs->creator_cred` with `U1` callers or silently falls back to `EROFS`.)
+   - `fsmount(FSMOUNT_CLOEXEC, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV [| MOUNT_ATTR_RDONLY])` -> produces a detached mount FD (`ovl_mntfd`) with `mnt_ns == NULL` (`seq_origin == 0`), which Linux allows the peer in `U1` to attach into `U1`'s mount namespace (`M1`) via `move_mount(ovl_mntfd, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH)`!
+5. Send `MountResponseWire::Ok` + `[ovl_mntfd]` over `cfd` and `_exit(0)` (kernel tears down the ephemeral private mount namespaces and unmounts `priv_mp` automatically when the worker exits).
+
+---
+
+## 5. AUFS-to-Native Whiteout Normalization (`src/client/whiteout.rs`)
+
+### Root Cause in `containers/storage`
+
+In Podman 5.4.2 (`containers/storage/drivers/overlay/overlay.go`), whenever `mount_program != ""` is configured:
+- `containers/storage` sets `"Native Overlay Diff": "false"`.
+- `(*Driver).getWhiteoutFormat()` unconditionally returns `AUFSWhiteoutFormat`.
+- Consequently, `podman pull`, `podman import`, and `podman commit` write layer deletions into `<graphroot>/overlay/<layer>/diff/` as 0-byte regular files:
+  - `.wh.<name>` (mode `0000` or `0644`) for deleted files/directories,
+  - `.wh..wh..opq` for opaque directories.
+
+Native kernel `overlayfs` only honors `char 0,0` whiteout device nodes and `user.overlay.opaque="y"` xattrs — it treats `.wh.*` files as ordinary hidden files, causing deleted lower-layer files to reappear across committed or multi-layer images.
+
+### Lazy One-Time Conversion Design
+
+Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteouts(lower_path)` on every `lowerdir` (never `upperdir` or `workdir`) on **both** the `Direct` and `Idmapped` paths inside `U1`:
+
+1. **Fast path (`O(1)`, lock-free)**:
+   - Opens canonicalized `lower_path` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+   - Reads `fgetxattr(root_fd, "user.idmap-overlay.wh-v1")`. If value == `"1"`, returns `Ok(())` immediately (1 syscall, zero `flock`, zero directory walk).
+2. **Slow path (runs once per newly pulled/committed layer)**:
+   - Acquires an exclusive `flock(LOCK_EX)` on `root_fd` (RAII `FlockGuard`), then re-checks `user.idmap-overlay.wh-v1` (double-checked locking for concurrent container starts).
+   - Performs an iterative DFS using `DirFrame { fd: OwnedFd, pending_subdirs: Vec<CString> }` and `rustix::fs::RawDir` (`getdents64`):
+     - Holds at most **`O(tree depth)`** simultaneously open FDs (preventing `EMFILE` on wide trees such as `node_modules/` or `/usr/share/doc`).
+     - Performs **zero `stat()` calls on normal files** (checks `d_type` + `.wh.` prefix; falls back to `statat(SYMLINK_NOFOLLOW)` only for `DT_UNKNOWN`).
+     - Never follows symlinks (`O_NOFOLLOW | O_DIRECTORY`).
+     - Skips non-empty `.wh.*` files, symlinks, and AUFS internal metadata (`.wh..wh.*` other than `.wh..wh..opq`), while correctly converting dotfiles like `.wh..hidden` -> `.hidden`.
+   - Applies conversions after `RawDir` finishes on each directory:
+     - `.wh..wh..opq`: `fsetxattr(dir_fd, "user.overlay.opaque", b"y")` then `unlinkat`.
+     - `.wh.<name>`: **crash-safe order** — `mknodat(dir_fd, <name>, S_IFCHR, 0, 0)` **first** (if `EEXIST`, verifies existing node is already `S_IFCHR && rdev == 0` for idempotent crash recovery, otherwise fails closed), then `unlinkat(".wh.<name>")`.
+     - Restores modified directory `(atime, mtime)` via `futimens`.
+   - Fails closed immediately without stamping `user.idmap-overlay.wh-v1` on any conversion error.
+   - On completion, stamps `user.idmap-overlay.wh-v1="1"` on `root_fd` (tolerating `EROFS`/`EACCES`/`EPERM`/`EOPNOTSUPP` only when `converted_count == 0`, e.g., read-only additional image stores containing zero AUFS whiteouts).
+
+### Compatibility with `podman save` / `podman push` (`tar-split`) & Reversibility
+
+- `containers/storage` uses `naiveDiff` (mounting the overlay) when `mount_program != ""`, so `podman diff` / `podman commit` observe native kernel whiteouts accurately.
+- `tar-split` (`tar-split/tar/asm/assemble.go`) skips payload reads for 0-byte entries (`if entry.Size == 0 { continue }`), so replacing 0-byte `.wh.*` files with `char 0,0` nodes does not break `podman save` or `podman push` (verified in `tests/podman_contract.rs`).
+- Layers normalized to `char 0,0` + `user.overlay.opaque="y"` are already in native kernel `overlayfs` format, making future removal of `mount_program` seamless.
+
+---
+
+## 6. Supervisor Concurrency, Wire Protocol & Security Model
+
+### Single-Threaded `poll()` + `SignalFd` Supervisor (`src/daemon/supervisor.rs`)
+
+- Strictly single-threaded in the parent process (safe for `fork()` without mutex lock poisoning).
+- Ignores `SIGPIPE`; captures `SIGCHLD`, `SIGTERM`, `SIGINT` via `signalfd(SFD_NONBLOCK | SFD_CLOEXEC)`.
+- Self-bound sockets (`--socket`) wrap `bind()` in an RAII `umask(0o777)` guard, call `listen()`, and only then widen permissions via `chmod(socket_mode)` — eliminating any bind-to-chmod or pre-listen permission race.
+- **Backpressure without busy-spinning**: omits `listen_fd` from `poll()` while `active_workers.len() >= max_workers` (default `16`, limit `1..=256`), letting the kernel `SOCK_SEQPACKET` listen backlog queue callers cleanly.
+- Accepts `cfd` with `SOCK_CLOEXEC` (explicitly without `SOCK_NONBLOCK` so `SO_RCVTIMEO`/`SO_SNDTIMEO` work in the worker).
+- **`CLOCK_MONOTONIC` watchdog**: computes `poll()` timeout from the earliest active worker's `Instant` deadline (`--worker-timeout-ms`, default `10_000 ms`). On expiry, sends `SIGKILL` and keeps tracking the PID until `waitpid(WNOHANG)` reaps it (preventing zombies and PID-reuse kill races).
+- Fails closed on `POLLERR` / `POLLNVAL` on either polled FD.
+- Graceful shutdown on `SIGTERM`/`SIGINT`: stops accepting, waits up to `2 s` grace before `SIGKILL`+reap of remaining workers, and unlinks `--socket` **only** when self-bound (never when systemd socket-activated via `LISTEN_FDS=1`).
+
+### Binary IPC Protocol (`crates/core/src/proto.rs`)
+
+- Transport: `AF_UNIX`, `SOCK_SEQPACKET`, `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`.
+- `MountRequestWire`: 20-byte LE header (`magic = 0x4944_4D50 "IDMP"`, `version = 1`, `flags`, `n_lowers`, `n_uid_maps`, `n_gid_maps`, `reserved = 0`) + 12-byte LE `(ctr_start, pause_start, len)` extents (`MAX_REQUEST_WIRE_BYTES = 8180`). Accompanied by `n_lowers` (RO) or `n_lowers + 2` (RW) `SCM_RIGHTS` directory FDs.
+- `MountResponseWire`: 16-byte LE header (`magic`, `version`, `errno`, `msg_len`, `reserved = 0`) + up to `512` UTF-8 bytes (`MAX_RESPONSE_WIRE_BYTES = 528`). Accompanied by `1` FD (`ovl_mntfd`) when `errno == 0`, or `0` FDs on error.
+
+### Unsafe Quarantine & Crate Layout
+
+- **`crates/core` (`idmap-overlay-core`)**: `#![forbid(unsafe_code)]`, zero external runtime dependencies — pure ID domain types, `/proc` map parser, `/etc/sub{u,g}id` parser, piecewise-linear composer, path policy, Podman CLI/option parser, wire codec.
+- **`crates/idmap-overlay/src/sys/`**: only location where `unsafe` is permitted; **`rustix`-first** for all standard Linux syscalls (`mount`, `openat2`, `net`, `process`, `thread` — including `rustix::thread::set_thread_groups` for `setgroups` and `rustix::thread::move_into_link_name_space` for `setns` — `event`, `pipe`, `fs`), with thin `rustix`-convention `libc` shims (`AsFd`/`BorrowedFd`/`OwnedFd`, `&CStr`, strongly typed flags, `rustix::io::Result<T>`) solely for syscalls `rustix` omits (`SYS_mount_setattr`, `fork`/`_exit`, `SYS_close_range`, `getpwuid_r`, `SO_PEERPIDFD`, `signalfd`/`sigprocmask`/`sigaction`/`sigemptyset`/`sigaddset`, and `dup2`).
+- **`crates/idmap-overlay/src/{backend,daemon,client,bin}/`** and all integration tests: **`#![forbid(unsafe_code)]`**.
+
+---
+
+## 7. Operational Filesystem Notes
+
+- **XFS `grpid` (BSD group inheritance)**: Some XFS mounts use the `grpid` mount option, causing newly created files in a directory to inherit the directory's GID rather than the process's `fsgid`. Inside container `/tmp` (`0777`, `root:root`) this can affect new files' GIDs identically to stock kernel `overlayfs`; `scripts/root_smoke_test.sh` logs backing filesystem mount options so operators are aware.
+- **`shared` mount propagation**: Systemd sets `/` to `MS_SHARED` by default. `PrivMount612` explicitly executes `unshare(CLONE_NEWNS)` + `mount("/", MS_REC | MS_PRIVATE)` before touching `--priv-mp`, preventing any propagation of temporary idmapped mounts into the host namespace.
+- **`--priv-mp` traversal permissions**: Because the worker traverses `--priv-mp` *after* dropping irreversibly into `U1` under `(worker_uid, worker_gid)`, `--priv-mp` and every ancestor directory up to `/` must carry `0111` (e.g. `0755`). `idmap-overlayd` validates the entire ancestor chain at startup and fails fast with exit code `2` if any component lacks `0111`.
