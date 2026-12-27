@@ -25,8 +25,12 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SETUID CAP_SETGID CAP_DAC
 NoNewPrivileges=yes
 
 # Safe kernel/process hardening compatible with CAP_SYS_ADMIN + unshare(CLONE_NEWUSER|CLONE_NEWNS)
-# + setns() + --allow-root. Do NOT enable ProtectHome=yes, ProtectSystem=strict, PrivateUsers=yes,
-# or RestrictNamespaces=yes here — those hide --allow-root paths or block namespace transitions.
+# + setns() + openat2() + --allow-root. Do NOT enable ProtectHome=yes, ProtectSystem=strict,
+# PrivateUsers=yes, RestrictNamespaces=yes, or RestrictSUIDSGID=yes here:
+# - ProtectHome / ProtectSystem=strict hide --allow-root paths or block mounts;
+# - PrivateUsers / RestrictNamespaces block namespace transitions;
+# - RestrictSUIDSGID=yes installs a seccomp filter that unconditionally blocks openat2(2) with ENOSYS
+#   (since seccomp cannot inspect struct open_how pointers), breaking RESOLVE_BENEATH containment.
 # PrivateTmp=yes gives the daemon its own isolated /tmp mount namespace; if an operator adds
 # --allow-root /tmp in a drop-in, they must also set PrivateTmp=no so host /tmp is visible.
 PrivateTmp=yes
@@ -35,7 +39,6 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 
