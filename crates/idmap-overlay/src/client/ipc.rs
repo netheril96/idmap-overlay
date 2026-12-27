@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use idmap_overlay_core::options::{IdmapSpec, OverlayMountSpec};
 use idmap_overlay_core::proto::{
@@ -14,24 +14,25 @@ use idmap_overlay_core::proto::{
 use rustix::fs::CWD;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
 
-use crate::client::{ClientConfig, ClientError};
+use crate::client::{ClientConfig, ClientError, whiteout};
 use crate::sys::mount::{MoveMountFlags, move_mount};
 use crate::sys::openat2::open_dir_opath;
 use crate::sys::sock::{recv_with_fds, send_with_fds, set_socket_timeouts};
 
-fn canonicalize_and_open_dir(path: &Path, label: &str) -> Result<OwnedFd, ClientError> {
+fn canonicalize_and_open_dir(path: &Path, label: &str) -> Result<(PathBuf, OwnedFd), ClientError> {
     let canon = fs::canonicalize(path).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to canonicalize {label} '{}': {e}",
             path.display()
         ))
     })?;
-    open_dir_opath(&canon).map_err(|e| {
+    let fd = open_dir_opath(&canon).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to open {label} directory '{}': {e}",
             canon.display()
         ))
-    })
+    })?;
+    Ok((canon, fd))
 }
 
 /// Opens all layer directories, sends the validated `MountRequestWire` + `SCM_RIGHTS` FDs to
@@ -50,10 +51,11 @@ pub(crate) fn request_mount_fd(
     let mut layer_fds: Vec<OwnedFd> = Vec::with_capacity(spec.lowers().len() + extra);
 
     for (idx, lower) in spec.lowers().iter().enumerate() {
-        layer_fds.push(canonicalize_and_open_dir(
-            lower,
-            &format!("lowerdir[{idx}]"),
-        )?);
+        let (canon, fd) = canonicalize_and_open_dir(lower, &format!("lowerdir[{idx}]"))?;
+        // Normalize AUFS `.wh.*` whiteouts on lower layers inside the caller's namespace before
+        // handing FDs to `idmap-overlayd` (never normalize upperdir or workdir).
+        whiteout::normalize_lower_whiteouts(&canon)?;
+        layer_fds.push(fd);
     }
 
     let mode = match spec {
@@ -64,8 +66,8 @@ pub(crate) fn request_mount_fd(
             volatile,
             ..
         } => {
-            layer_fds.push(canonicalize_and_open_dir(upper, "upperdir")?);
-            layer_fds.push(canonicalize_and_open_dir(work, "workdir")?);
+            layer_fds.push(canonicalize_and_open_dir(upper, "upperdir")?.1);
+            layer_fds.push(canonicalize_and_open_dir(work, "workdir")?.1);
             WireOverlayMode::ReadWrite {
                 volatile: *volatile,
             }

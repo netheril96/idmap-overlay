@@ -17,6 +17,7 @@ use idmap_overlay_core::options::{MappingMode, MountProgramCommand, parse_mount_
 
 pub mod direct;
 pub mod ipc;
+pub mod whiteout;
 
 /// Default Unix `SOCK_SEQPACKET` daemon socket path.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/idmap-overlayd.sock";

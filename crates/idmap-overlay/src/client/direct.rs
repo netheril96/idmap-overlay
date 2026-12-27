@@ -6,7 +6,7 @@ use idmap_overlay_core::options::OverlayMountSpec;
 use rustix::fs::CWD;
 use rustix::io::Errno;
 
-use crate::client::ClientError;
+use crate::client::{ClientError, whiteout};
 use crate::sys::mount::{
     FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, fsconfig_create, fsconfig_set_flag,
     fsconfig_set_string, fsmount, fsopen, move_mount, read_fs_context_log,
@@ -16,6 +16,11 @@ use crate::sys::mount::{
 /// (`U1+M1`) using `fsopen`/`fsconfig`/`fsmount`/`move_mount` with `userxattr` and
 /// `MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV` (plus `MOUNT_ATTR_RDONLY` for `ReadOnly` mounts).
 pub fn mount_direct(spec: &OverlayMountSpec, target: &Path) -> Result<(), ClientError> {
+    // Normalize any AUFS `.wh.*` whiteouts in lower layers before mounting (never upper/work).
+    for lower in spec.lowers() {
+        whiteout::normalize_lower_whiteouts(lower)?;
+    }
+
     let fsfd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
         .map_err(|e| ClientError::Runtime(format!("fsopen(overlay) failed: {e}")))?;
 
