@@ -1,12 +1,30 @@
 //! Safe `openat2(2)` containment wrappers and unlinked-directory checks.
 
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::ffi::OsString;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 use idmap_overlay_core::path_policy::RelPath;
-use rustix::fs::{self, Mode, OFlags, ResolveFlags};
+use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};
 use rustix::io;
+
+/// Opens an existing directory with `O_PATH | O_DIRECTORY | O_CLOEXEC`.
+pub fn open_dir_opath<P: rustix::path::Arg>(path: P) -> io::Result<OwnedFd> {
+    fs::openat(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Resolves the canonical kernel path of an open file descriptor via `readlink("/proc/self/fd/<fd>")`.
+pub fn readlink_proc_fd(fd: impl AsFd) -> io::Result<PathBuf> {
+    let link_path = format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd());
+    let target = fs::readlink(link_path, Vec::new())?;
+    Ok(PathBuf::from(OsString::from_vec(target.into_bytes())))
+}
 
 /// Opens a directory strictly beneath `dirfd` with `O_PATH | O_DIRECTORY | O_CLOEXEC` and
 /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` (plus `RESOLVE_NO_XDEV` when `no_xdev` is `true`).
@@ -51,20 +69,14 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use idmap_overlay_core::path_policy::PathPolicyError;
-    use rustix::fs::{CWD, fstat, openat};
+    use rustix::fs::fstat;
     use rustix::io::{Errno, FdFlags, fcntl_getfd};
     use tempfile::TempDir;
 
     use super::*;
 
-    fn open_dir_opath(path: &Path) -> OwnedFd {
-        openat(
-            CWD,
-            path,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .unwrap()
+    fn open_test_dir(path: &Path) -> OwnedFd {
+        open_dir_opath(path).unwrap()
     }
 
     #[test]
@@ -73,8 +85,12 @@ mod tests {
         let nested = tmp.path().join("a/b c");
         stdfs::create_dir_all(&nested).unwrap();
 
-        let root_fd = open_dir_opath(tmp.path());
+        let root_fd = open_test_dir(tmp.path());
         let root_st = fstat(&root_fd).unwrap();
+
+        // readlink_proc_fd resolves the canonical path of the O_PATH FD.
+        let resolved_root = readlink_proc_fd(&root_fd).unwrap();
+        assert_eq!(resolved_root, stdfs::canonicalize(tmp.path()).unwrap());
 
         // "." resolves to dirfd itself.
         let dot_fd = openat2_dir_beneath(&root_fd, &RelPath::dot(), true).unwrap();
@@ -89,7 +105,7 @@ mod tests {
         let rel = RelPath::parse("a/b c").unwrap();
         let nested_fd = openat2_dir_beneath(&root_fd, &rel, true).unwrap();
         let nested_st = fstat(&nested_fd).unwrap();
-        let direct_st = fstat(open_dir_opath(&nested)).unwrap();
+        let direct_st = fstat(open_test_dir(&nested)).unwrap();
         assert_eq!(
             (nested_st.st_dev, nested_st.st_ino),
             (direct_st.st_dev, direct_st.st_ino)
@@ -105,7 +121,7 @@ mod tests {
         symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
         stdfs::write(tmp.path().join("regular_file"), b"hello").unwrap();
 
-        let root_fd = open_dir_opath(tmp.path());
+        let root_fd = open_test_dir(tmp.path());
 
         // Intermediate symlink rejected with ELOOP.
         let err =
@@ -142,7 +158,7 @@ mod tests {
         ));
 
         // Kernel-level RESOLVE_BENEATH rejection via raw openat2.
-        let sub_fd = open_dir_opath(&sub);
+        let sub_fd = open_test_dir(&sub);
         assert_eq!(
             openat2_dir_beneath_raw(&sub_fd, "..", false).unwrap_err(),
             Errno::XDEV
@@ -159,7 +175,7 @@ mod tests {
         let dir = tmp.path().join("target");
         stdfs::create_dir(&dir).unwrap();
 
-        let fd = open_dir_opath(&dir);
+        let fd = open_test_dir(&dir);
         assert!(!is_unlinked_or_deleted(&fd, &dir).unwrap());
         assert!(is_unlinked_or_deleted(&fd, Path::new("/tmp/some/dir (deleted)")).unwrap());
         assert!(!is_unlinked_or_deleted(&fd, Path::new("/tmp/some (deleted) middle/dir")).unwrap());

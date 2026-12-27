@@ -1,0 +1,671 @@
+#![forbid(unsafe_code)]
+
+//! Privileged daemon (`idmap-overlayd`) configuration, single-threaded supervisor, and
+//! disposable per-connection worker.
+
+use std::error::Error;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rustix::fs::{FileType, fstat};
+
+use crate::sys::openat2::open_dir_opath;
+
+pub mod supervisor;
+pub mod worker;
+
+/// Default private mountpoint directory (`--priv-mp`).
+pub const DEFAULT_PRIV_MP: &str = "/run/idmap-overlayd/mp";
+
+/// Default `/etc/subuid` path (`--subuid`).
+pub const DEFAULT_SUBUID_PATH: &str = "/etc/subuid";
+
+/// Default `/etc/subgid` path (`--subgid`).
+pub const DEFAULT_SUBGID_PATH: &str = "/etc/subgid";
+
+/// Default maximum concurrent disposable worker processes (`--max-workers`).
+pub const DEFAULT_MAX_WORKERS: usize = 16;
+
+/// Upper bound on `--max-workers`.
+pub const MAX_WORKERS_LIMIT: usize = 256;
+
+/// Default worker watchdog deadline in milliseconds (`--worker-timeout-ms`).
+pub const DEFAULT_WORKER_TIMEOUT_MS: u64 = 10_000;
+
+/// Default per-socket `SO_RCVTIMEO` / `SO_SNDTIMEO` in milliseconds (`--io-timeout-ms`).
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 5_000;
+
+/// Minimum allowed timeout in milliseconds for `--worker-timeout-ms` and `--io-timeout-ms`.
+pub const MIN_TIMEOUT_MS: u64 = 100;
+
+/// Default octal file mode applied when binding `--socket` directly (`--socket-mode`).
+pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
+
+/// Default graceful shutdown wait before sending `SIGKILL` to remaining workers.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Parsed top-level command for `idmap-overlayd`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DaemonCommand {
+    Version,
+    Help,
+    Run(DaemonConfig),
+}
+
+/// Validated CLI configuration for `idmap-overlayd`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonConfig {
+    pub socket: Option<PathBuf>,
+    pub allow_roots: Vec<PathBuf>,
+    pub priv_mp: PathBuf,
+    pub subuid_path: PathBuf,
+    pub subgid_path: PathBuf,
+    pub max_workers: usize,
+    pub worker_timeout: Duration,
+    pub io_timeout: Duration,
+    pub socket_mode: u32,
+}
+
+/// Error returned while parsing `idmap-overlayd` CLI arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    InvalidUtf8,
+    NulByte,
+    StandaloneFlagWithExtraArgs(&'static str),
+    UnknownFlag(String),
+    UnexpectedArgument(String),
+    MissingValue(&'static str),
+    DuplicateFlag(&'static str),
+    EmptyPath(&'static str),
+    MissingAllowRoot,
+    InvalidMaxWorkers(String),
+    InvalidTimeout { flag: &'static str, value: String },
+    InvalidSocketMode(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUtf8 => write!(f, "command-line argument is not valid UTF-8"),
+            Self::NulByte => write!(f, "command-line argument contains a NUL byte"),
+            Self::StandaloneFlagWithExtraArgs(flag) => {
+                write!(f, "{flag} cannot be combined with other arguments")
+            }
+            Self::UnknownFlag(flag) => write!(f, "unknown flag: {flag}"),
+            Self::UnexpectedArgument(arg) => write!(f, "unexpected positional argument: {arg}"),
+            Self::MissingValue(flag) => write!(f, "flag {flag} requires a value"),
+            Self::DuplicateFlag(flag) => write!(f, "flag {flag} specified more than once"),
+            Self::EmptyPath(flag) => write!(f, "flag {flag} requires a non-empty path"),
+            Self::MissingAllowRoot => {
+                write!(f, "at least one --allow-root <dir> is required")
+            }
+            Self::InvalidMaxWorkers(v) => write!(
+                f,
+                "invalid --max-workers '{v}' (expected integer in 1..={MAX_WORKERS_LIMIT})"
+            ),
+            Self::InvalidTimeout { flag, value } => write!(
+                f,
+                "invalid {flag} '{value}' (expected integer milliseconds >= {MIN_TIMEOUT_MS})"
+            ),
+            Self::InvalidSocketMode(v) => {
+                write!(
+                    f,
+                    "invalid --socket-mode '{v}' (expected octal 0000..=0777)"
+                )
+            }
+        }
+    }
+}
+
+impl Error for ConfigError {}
+
+fn parse_strict_ascii_usize(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<usize>().ok()
+}
+
+fn parse_strict_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_strict_octal_mode(s: &str) -> Option<u32> {
+    let digits = s.strip_prefix("0o").unwrap_or(s);
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return None;
+    }
+    let val = u32::from_str_radix(digits, 8).ok()?;
+    if val <= 0o777 { Some(val) } else { None }
+}
+
+impl DaemonConfig {
+    /// Parses `idmap-overlayd` CLI arguments (`argv[1..]`, excluding the program name).
+    pub fn parse<S: AsRef<OsStr>>(args: &[S]) -> Result<DaemonCommand, ConfigError> {
+        let mut str_args = Vec::with_capacity(args.len());
+        for arg in args {
+            let s = arg.as_ref().to_str().ok_or(ConfigError::InvalidUtf8)?;
+            if s.contains('\0') {
+                return Err(ConfigError::NulByte);
+            }
+            str_args.push(s);
+        }
+
+        if str_args.contains(&"--version") {
+            return if str_args.len() == 1 {
+                Ok(DaemonCommand::Version)
+            } else {
+                Err(ConfigError::StandaloneFlagWithExtraArgs("--version"))
+            };
+        }
+        if str_args.contains(&"--help") || str_args.contains(&"-h") {
+            return if str_args.len() == 1 {
+                Ok(DaemonCommand::Help)
+            } else {
+                Err(ConfigError::StandaloneFlagWithExtraArgs("--help"))
+            };
+        }
+
+        let mut socket: Option<PathBuf> = None;
+        let mut allow_roots: Vec<PathBuf> = Vec::new();
+        let mut priv_mp: Option<PathBuf> = None;
+        let mut subuid_path: Option<PathBuf> = None;
+        let mut subgid_path: Option<PathBuf> = None;
+        let mut max_workers: Option<usize> = None;
+        let mut worker_timeout_ms: Option<u64> = None;
+        let mut io_timeout_ms: Option<u64> = None;
+        let mut socket_mode: Option<u32> = None;
+
+        let mut i = 0;
+        while i < str_args.len() {
+            let raw = str_args[i];
+            if !raw.starts_with('-') {
+                return Err(ConfigError::UnexpectedArgument(raw.to_owned()));
+            }
+
+            let (flag, inline_val) = match raw.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (raw, None),
+            };
+
+            let next_val =
+                |flag_name: &'static str, idx: &mut usize| -> Result<&str, ConfigError> {
+                    if let Some(v) = inline_val {
+                        *idx += 1;
+                        Ok(v)
+                    } else {
+                        let Some(&v) = str_args.get(*idx + 1) else {
+                            return Err(ConfigError::MissingValue(flag_name));
+                        };
+                        *idx += 2;
+                        Ok(v)
+                    }
+                };
+
+            match flag {
+                "--socket" => {
+                    if socket.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--socket"));
+                    }
+                    let v = next_val("--socket", &mut i)?;
+                    if v.is_empty() {
+                        return Err(ConfigError::EmptyPath("--socket"));
+                    }
+                    socket = Some(PathBuf::from(v));
+                }
+                "--allow-root" => {
+                    let v = next_val("--allow-root", &mut i)?;
+                    if v.is_empty() {
+                        return Err(ConfigError::EmptyPath("--allow-root"));
+                    }
+                    allow_roots.push(PathBuf::from(v));
+                }
+                "--priv-mp" => {
+                    if priv_mp.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--priv-mp"));
+                    }
+                    let v = next_val("--priv-mp", &mut i)?;
+                    if v.is_empty() {
+                        return Err(ConfigError::EmptyPath("--priv-mp"));
+                    }
+                    priv_mp = Some(PathBuf::from(v));
+                }
+                "--subuid" => {
+                    if subuid_path.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--subuid"));
+                    }
+                    let v = next_val("--subuid", &mut i)?;
+                    if v.is_empty() {
+                        return Err(ConfigError::EmptyPath("--subuid"));
+                    }
+                    subuid_path = Some(PathBuf::from(v));
+                }
+                "--subgid" => {
+                    if subgid_path.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--subgid"));
+                    }
+                    let v = next_val("--subgid", &mut i)?;
+                    if v.is_empty() {
+                        return Err(ConfigError::EmptyPath("--subgid"));
+                    }
+                    subgid_path = Some(PathBuf::from(v));
+                }
+                "--max-workers" => {
+                    if max_workers.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--max-workers"));
+                    }
+                    let v = next_val("--max-workers", &mut i)?;
+                    let parsed = parse_strict_ascii_usize(v)
+                        .filter(|&n| (1..=MAX_WORKERS_LIMIT).contains(&n))
+                        .ok_or_else(|| ConfigError::InvalidMaxWorkers(v.to_owned()))?;
+                    max_workers = Some(parsed);
+                }
+                "--worker-timeout-ms" => {
+                    if worker_timeout_ms.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--worker-timeout-ms"));
+                    }
+                    let v = next_val("--worker-timeout-ms", &mut i)?;
+                    let parsed = parse_strict_ascii_u64(v)
+                        .filter(|&ms| ms >= MIN_TIMEOUT_MS)
+                        .ok_or_else(|| ConfigError::InvalidTimeout {
+                            flag: "--worker-timeout-ms",
+                            value: v.to_owned(),
+                        })?;
+                    worker_timeout_ms = Some(parsed);
+                }
+                "--io-timeout-ms" => {
+                    if io_timeout_ms.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--io-timeout-ms"));
+                    }
+                    let v = next_val("--io-timeout-ms", &mut i)?;
+                    let parsed = parse_strict_ascii_u64(v)
+                        .filter(|&ms| ms >= MIN_TIMEOUT_MS)
+                        .ok_or_else(|| ConfigError::InvalidTimeout {
+                            flag: "--io-timeout-ms",
+                            value: v.to_owned(),
+                        })?;
+                    io_timeout_ms = Some(parsed);
+                }
+                "--socket-mode" => {
+                    if socket_mode.is_some() {
+                        return Err(ConfigError::DuplicateFlag("--socket-mode"));
+                    }
+                    let v = next_val("--socket-mode", &mut i)?;
+                    let parsed = parse_strict_octal_mode(v)
+                        .ok_or_else(|| ConfigError::InvalidSocketMode(v.to_owned()))?;
+                    socket_mode = Some(parsed);
+                }
+                _ => return Err(ConfigError::UnknownFlag(raw.to_owned())),
+            }
+        }
+
+        if allow_roots.is_empty() {
+            return Err(ConfigError::MissingAllowRoot);
+        }
+
+        Ok(DaemonCommand::Run(Self {
+            socket,
+            allow_roots,
+            priv_mp: priv_mp.unwrap_or_else(|| PathBuf::from(DEFAULT_PRIV_MP)),
+            subuid_path: subuid_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SUBUID_PATH)),
+            subgid_path: subgid_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SUBGID_PATH)),
+            max_workers: max_workers.unwrap_or(DEFAULT_MAX_WORKERS),
+            worker_timeout: Duration::from_millis(
+                worker_timeout_ms.unwrap_or(DEFAULT_WORKER_TIMEOUT_MS),
+            ),
+            io_timeout: Duration::from_millis(io_timeout_ms.unwrap_or(DEFAULT_IO_TIMEOUT_MS)),
+            socket_mode: socket_mode.unwrap_or(DEFAULT_SOCKET_MODE),
+        }))
+    }
+}
+
+/// Canonicalized `--allow-root` directory pinned open as an `O_PATH | O_DIRECTORY | O_CLOEXEC` FD.
+pub struct AllowRoot {
+    pub path: PathBuf,
+    pub fd: OwnedFd,
+}
+
+/// Error returned while validating startup filesystem resources (`--allow-root`, `--priv-mp`).
+#[derive(Debug)]
+pub enum StartupError {
+    MissingAllowRoot,
+    InvalidAllowRoot { path: PathBuf, reason: String },
+    InvalidPrivMp { path: PathBuf, reason: String },
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingAllowRoot => {
+                write!(f, "at least one --allow-root directory is required")
+            }
+            Self::InvalidAllowRoot { path, reason } => {
+                write!(f, "invalid --allow-root '{}': {reason}", path.display())
+            }
+            Self::InvalidPrivMp { path, reason } => {
+                write!(f, "invalid --priv-mp '{}': {reason}", path.display())
+            }
+        }
+    }
+}
+
+impl Error for StartupError {}
+
+/// Canonicalizes each configured `--allow-root`, verifies it is a live directory, deduplicates
+/// identical canonical paths, and opens an `O_PATH | O_DIRECTORY | O_CLOEXEC` anchor FD for each.
+pub fn open_allow_roots(raw_roots: &[PathBuf]) -> Result<Vec<AllowRoot>, StartupError> {
+    if raw_roots.is_empty() {
+        return Err(StartupError::MissingAllowRoot);
+    }
+
+    let mut opened: Vec<AllowRoot> = Vec::with_capacity(raw_roots.len());
+    for raw in raw_roots {
+        let canon = fs::canonicalize(raw).map_err(|e| StartupError::InvalidAllowRoot {
+            path: raw.clone(),
+            reason: format!("canonicalize failed: {e}"),
+        })?;
+        if opened.iter().any(|existing| existing.path == canon) {
+            continue;
+        }
+        let fd = open_dir_opath(&canon).map_err(|e| StartupError::InvalidAllowRoot {
+            path: canon.clone(),
+            reason: format!("open O_PATH|O_DIRECTORY failed: {e}"),
+        })?;
+        let st = fstat(&fd).map_err(|e| StartupError::InvalidAllowRoot {
+            path: canon.clone(),
+            reason: format!("fstat failed: {e}"),
+        })?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(StartupError::InvalidAllowRoot {
+                path: canon,
+                reason: "not a directory".to_owned(),
+            });
+        }
+        if st.st_nlink == 0 {
+            return Err(StartupError::InvalidAllowRoot {
+                path: canon,
+                reason: "directory is unlinked".to_owned(),
+            });
+        }
+        opened.push(AllowRoot { path: canon, fd });
+    }
+
+    Ok(opened)
+}
+
+/// Canonicalizes `--priv-mp` and verifies that both `--priv-mp` itself and every ancestor
+/// directory up to `/` are existing directories with all `+x` (`0o111`) traversal bits set so
+/// unprivileged `U1` workers can traverse `--priv-mp` after `setns(CLONE_NEWUSER)`.
+pub fn validate_and_canonicalize_priv_mp(priv_mp: &Path) -> Result<PathBuf, StartupError> {
+    let canon = fs::canonicalize(priv_mp).map_err(|e| StartupError::InvalidPrivMp {
+        path: priv_mp.to_path_buf(),
+        reason: format!("canonicalize failed: {e}"),
+    })?;
+
+    for dir in canon.ancestors() {
+        let meta = fs::metadata(dir).map_err(|e| StartupError::InvalidPrivMp {
+            path: dir.to_path_buf(),
+            reason: format!("stat failed: {e}"),
+        })?;
+        if !meta.is_dir() {
+            return Err(StartupError::InvalidPrivMp {
+                path: dir.to_path_buf(),
+                reason: "must be an existing directory".to_owned(),
+            });
+        }
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) != 0o111 {
+            return Err(StartupError::InvalidPrivMp {
+                path: dir.to_path_buf(),
+                reason: format!(
+                    "mode {:04o} lacks required 0111 (+x) traversal bits",
+                    mode & 0o7777
+                ),
+            });
+        }
+    }
+
+    Ok(canon)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn parse_defaults_and_repeatable_allow_roots() {
+        let cmd =
+            DaemonConfig::parse(&["--allow-root", "/home", "--allow-root=/ext/home"]).unwrap();
+
+        assert_eq!(
+            cmd,
+            DaemonCommand::Run(DaemonConfig {
+                socket: None,
+                allow_roots: vec![PathBuf::from("/home"), PathBuf::from("/ext/home")],
+                priv_mp: PathBuf::from(DEFAULT_PRIV_MP),
+                subuid_path: PathBuf::from(DEFAULT_SUBUID_PATH),
+                subgid_path: PathBuf::from(DEFAULT_SUBGID_PATH),
+                max_workers: DEFAULT_MAX_WORKERS,
+                worker_timeout: Duration::from_millis(DEFAULT_WORKER_TIMEOUT_MS),
+                io_timeout: Duration::from_millis(DEFAULT_IO_TIMEOUT_MS),
+                socket_mode: DEFAULT_SOCKET_MODE,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_all_explicit_flags_and_standalone_commands() {
+        assert_eq!(
+            DaemonConfig::parse(&["--version"]).unwrap(),
+            DaemonCommand::Version
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--help"]).unwrap(),
+            DaemonCommand::Help
+        );
+        assert_eq!(DaemonConfig::parse(&["-h"]).unwrap(), DaemonCommand::Help);
+
+        let cmd = DaemonConfig::parse(&[
+            "--socket",
+            "/run/custom.sock",
+            "--allow-root",
+            "/var/home",
+            "--priv-mp=/tmp/mp",
+            "--subuid",
+            "/tmp/subuid",
+            "--subgid=/tmp/subgid",
+            "--max-workers",
+            "32",
+            "--worker-timeout-ms=2500",
+            "--io-timeout-ms",
+            "1500",
+            "--socket-mode",
+            "0660",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            cmd,
+            DaemonCommand::Run(DaemonConfig {
+                socket: Some(PathBuf::from("/run/custom.sock")),
+                allow_roots: vec![PathBuf::from("/var/home")],
+                priv_mp: PathBuf::from("/tmp/mp"),
+                subuid_path: PathBuf::from("/tmp/subuid"),
+                subgid_path: PathBuf::from("/tmp/subgid"),
+                max_workers: 32,
+                worker_timeout: Duration::from_millis(2500),
+                io_timeout: Duration::from_millis(1500),
+                socket_mode: 0o660,
+            })
+        );
+
+        // Also accepts `0o` octal prefix and exact boundaries (1, 256, 100ms, 0777, 0000).
+        let boundary = DaemonConfig::parse(&[
+            "--allow-root",
+            "/home",
+            "--max-workers",
+            "256",
+            "--worker-timeout-ms",
+            "100",
+            "--io-timeout-ms",
+            "100",
+            "--socket-mode",
+            "0o600",
+        ])
+        .unwrap();
+        let DaemonCommand::Run(cfg) = boundary else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.max_workers, 256);
+        assert_eq!(cfg.worker_timeout, Duration::from_millis(100));
+        assert_eq!(cfg.io_timeout, Duration::from_millis(100));
+        assert_eq!(cfg.socket_mode, 0o600);
+    }
+
+    #[test]
+    fn parse_rejects_missing_allow_root_unknown_duplicate_and_malformed_values() {
+        assert_eq!(
+            DaemonConfig::parse(&[] as &[&str]),
+            Err(ConfigError::MissingAllowRoot)
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--socket", "/tmp/a.sock"]),
+            Err(ConfigError::MissingAllowRoot)
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--version", "--allow-root", "/home"]),
+            Err(ConfigError::StandaloneFlagWithExtraArgs("--version"))
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--help", "--allow-root", "/home"]),
+            Err(ConfigError::StandaloneFlagWithExtraArgs("--help"))
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--allow-root", "/home", "--bogus"]),
+            Err(ConfigError::UnknownFlag("--bogus".to_owned()))
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--allow-root", "/home", "extra"]),
+            Err(ConfigError::UnexpectedArgument("extra".to_owned()))
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--allow-root"]),
+            Err(ConfigError::MissingValue("--allow-root"))
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--allow-root="]),
+            Err(ConfigError::EmptyPath("--allow-root"))
+        );
+        assert_eq!(
+            DaemonConfig::parse(&["--allow-root", "/home", "--socket", "/a", "--socket", "/b"]),
+            Err(ConfigError::DuplicateFlag("--socket"))
+        );
+
+        // Invalid max-workers
+        for bad in ["0", "257", "-1", "+4", "abc", ""] {
+            assert_eq!(
+                DaemonConfig::parse(&["--allow-root", "/home", "--max-workers", bad]),
+                Err(ConfigError::InvalidMaxWorkers(bad.to_owned()))
+            );
+        }
+
+        // Invalid timeouts (< 100ms or malformed)
+        for bad in ["0", "99", "-100", "+100", "10s", ""] {
+            assert_eq!(
+                DaemonConfig::parse(&["--allow-root", "/home", "--worker-timeout-ms", bad]),
+                Err(ConfigError::InvalidTimeout {
+                    flag: "--worker-timeout-ms",
+                    value: bad.to_owned(),
+                })
+            );
+            assert_eq!(
+                DaemonConfig::parse(&["--allow-root", "/home", "--io-timeout-ms", bad]),
+                Err(ConfigError::InvalidTimeout {
+                    flag: "--io-timeout-ms",
+                    value: bad.to_owned(),
+                })
+            );
+        }
+
+        // Invalid octal socket modes
+        for bad in ["", "0888", "1000", "4777", "abc", "-666", "+666", "06666"] {
+            assert_eq!(
+                DaemonConfig::parse(&["--allow-root", "/home", "--socket-mode", bad]),
+                Err(ConfigError::InvalidSocketMode(bad.to_owned()))
+            );
+        }
+
+        // NUL byte & invalid UTF-8
+        assert_eq!(
+            DaemonConfig::parse(&["--allow-root", "/home\0bad"]),
+            Err(ConfigError::NulByte)
+        );
+        let bad_utf8 = OsString::from(OsStr::from_bytes(b"/home/\xff"));
+        assert_eq!(
+            DaemonConfig::parse(&[OsString::from("--allow-root"), bad_utf8]),
+            Err(ConfigError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn startup_validates_allow_roots_and_priv_mp_traversal_bits() {
+        let tmp = TempDir::new().unwrap();
+        let root_a = tmp.path().join("root_a");
+        let file_not_dir = tmp.path().join("not_a_dir");
+        fs::create_dir(&root_a).unwrap();
+        fs::write(&file_not_dir, b"x").unwrap();
+
+        // Valid allow-root (including duplicate -> deduplicated).
+        let opened = open_allow_roots(&[root_a.clone(), root_a.join(".")]).unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].path, fs::canonicalize(&root_a).unwrap());
+
+        // File and missing path rejected.
+        assert!(open_allow_roots(std::slice::from_ref(&file_not_dir)).is_err());
+        assert!(open_allow_roots(&[tmp.path().join("missing")]).is_err());
+
+        // Ensure temp dir itself is traversable (TempDir defaults to 0700 on Linux).
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // priv_mp with 0755 under 0755 parent passes.
+        let parent = tmp.path().join("parent");
+        let mp = parent.join("mp");
+        fs::create_dir_all(&mp).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mp, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            validate_and_canonicalize_priv_mp(&mp).unwrap(),
+            fs::canonicalize(&mp).unwrap()
+        );
+
+        // 0700 ancestor of a 0755 priv_mp MUST fail closed.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let ancestor_err = validate_and_canonicalize_priv_mp(&mp).unwrap_err();
+        assert!(ancestor_err.to_string().contains("0111"));
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // priv_mp itself with 0700 fails closed.
+        fs::set_permissions(&mp, fs::Permissions::from_mode(0o700)).unwrap();
+        let self_err = validate_and_canonicalize_priv_mp(&mp).unwrap_err();
+        assert!(self_err.to_string().contains("0111"));
+        // Restore perms so TempDir cleanup always succeeds.
+        fs::set_permissions(&mp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(validate_and_canonicalize_priv_mp(&file_not_dir).is_err());
+    }
+}

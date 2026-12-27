@@ -1,0 +1,561 @@
+#![forbid(unsafe_code)]
+
+//! Strictly single-threaded (`harness = false`) integration tests for the `idmap-overlayd`
+//! supervisor (`fork()`, `poll()`, `SignalFd`, `max_workers` backpressure, `SIGCHLD` coalescing,
+//! `CLOCK_MONOTONIC` `SIGKILL` watchdog, and graceful `SIGTERM` shutdown).
+//!
+//! Because this binary runs with `harness = false`, `main()` executes on the sole process thread
+//! (zero background libtest threads), upholding the single-threaded precondition for `fork()` and
+//! ensuring process-directed `SIGTERM` / `SIGCHLD` signals are delivered strictly through
+//! `SignalFd` with zero sleeps and zero flakiness.
+
+use std::fs;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use idmap_overlay::daemon::supervisor::{
+    ListenerSocket, SupervisorOptions, SupervisorStats, bind_seqpacket_listener, run_supervisor,
+};
+use idmap_overlay::sys::ns::{ForkResult, exit_immediately, fork_process};
+use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, send_with_fds, set_socket_timeouts};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::{self, Errno};
+use rustix::net::{
+    AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
+};
+use rustix::pipe::{PipeFlags, pipe_with};
+use rustix::process::{Pid, Signal, WaitOptions, getpid, kill_process, waitpid};
+use tempfile::TempDir;
+
+fn read_exact(fd: impl AsFd, buf: &mut [u8]) {
+    let fd = fd.as_fd();
+    let mut off = 0;
+    while off < buf.len() {
+        match io::read(fd, &mut buf[off..]) {
+            Ok(0) => panic!(
+                "unexpected EOF while reading pipe (got {off}/{} bytes)",
+                buf.len()
+            ),
+            Ok(n) => off += n,
+            Err(Errno::INTR) => continue,
+            Err(e) => panic!("pipe read failed: {e}"),
+        }
+    }
+}
+
+fn write_all(fd: impl AsFd, data: &[u8]) {
+    let fd = fd.as_fd();
+    let mut off = 0;
+    while off < data.len() {
+        match io::write(fd, &data[off..]) {
+            Ok(0) => panic!("unexpected zero-byte pipe write"),
+            Ok(n) => off += n,
+            Err(Errno::INTR) => continue,
+            Err(e) => panic!("pipe write failed: {e}"),
+        }
+    }
+}
+
+fn encode_stats(stats: SupervisorStats) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&stats.accepted_connections.to_le_bytes());
+    out[8..16].copy_from_slice(&stats.reaped_workers.to_le_bytes());
+    out[16..24].copy_from_slice(&stats.timed_out_workers.to_le_bytes());
+    out[24..32].copy_from_slice(&stats.poll_iterations.to_le_bytes());
+    out
+}
+
+fn decode_stats(bytes: [u8; 32]) -> SupervisorStats {
+    SupervisorStats {
+        accepted_connections: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+        reaped_workers: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        timed_out_workers: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        poll_iterations: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+    }
+}
+
+fn connect_seqpacket(sock_path: &Path) -> OwnedFd {
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    set_socket_timeouts(&fd, Duration::from_secs(5)).unwrap();
+    let addr = SocketAddrUnix::new(sock_path).unwrap();
+    connect(&fd, &addr).unwrap();
+    fd
+}
+
+fn wait_child_success(pid: Pid) {
+    loop {
+        match waitpid(Some(pid), WaitOptions::empty()) {
+            Ok(Some((_, status))) => {
+                assert!(
+                    status.exited() && status.exit_status() == Some(0),
+                    "supervisor child exited abnormally: {status:?}"
+                );
+                return;
+            }
+            Ok(None) => panic!("blocking waitpid returned None"),
+            Err(Errno::INTR) => continue,
+            Err(e) => panic!("waitpid failed: {e}"),
+        }
+    }
+}
+
+fn test_backpressure_max_workers_saturation() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("backpressure.sock");
+    let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
+
+    let (entered_r, entered_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    let (release_r, release_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    let (stats_r, stats_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+
+    let sup_pid = match fork_process().unwrap() {
+        ForkResult::Child => {
+            drop((entered_r, release_w, stats_r));
+            let opts = SupervisorOptions {
+                max_workers: 2,
+                worker_timeout: Duration::from_secs(5),
+                shutdown_grace: Duration::from_secs(2),
+            };
+            let mut handler = |cfd: OwnedFd| -> i32 {
+                write_all(&entered_w, b"E");
+                let mut token = [0u8; 1];
+                read_exact(&release_r, &mut token);
+                send_with_fds(&cfd, b"ok", &[]).unwrap();
+                0
+            };
+            let stats = run_supervisor(listener, opts, &mut handler).unwrap();
+            write_all(&stats_w, &encode_stats(stats));
+            exit_immediately(0);
+        }
+        ForkResult::Parent(pid) => pid,
+    };
+
+    drop((listener, entered_w, release_r, stats_w));
+
+    // Connect 3 clients while max_workers = 2.
+    let c1 = connect_seqpacket(&sock_path);
+    let c2 = connect_seqpacket(&sock_path);
+    let c3 = connect_seqpacket(&sock_path);
+
+    // First 2 workers enter concurrently.
+    let mut entered = [0u8; 2];
+    read_exact(&entered_r, &mut entered);
+    assert_eq!(&entered, b"EE");
+
+    // 3rd client must remain queued in the kernel backlog while saturated (not accepted yet).
+    let mut pfd = [PollFd::new(&entered_r, PollFlags::IN)];
+    let wait = Timespec {
+        tv_sec: 0,
+        tv_nsec: 40_000_000, // 40ms
+    };
+    let ready = poll(&mut pfd, Some(&wait)).unwrap();
+    assert_eq!(
+        ready, 0,
+        "3rd worker must not be spawned while active_workers == max_workers"
+    );
+
+    // Release 1 worker -> slot frees -> 3rd client is immediately accepted!
+    write_all(&release_w, b"R");
+    let mut third = [0u8; 1];
+    read_exact(&entered_r, &mut third);
+    assert_eq!(&third, b"E");
+
+    // Release remaining 2 workers and verify all 3 clients receive their reply.
+    write_all(&release_w, b"RR");
+    for client in [&c1, &c2, &c3] {
+        let (payload, fds) = recv_with_fds(client, 64, 0).unwrap();
+        assert_eq!(payload, b"ok");
+        assert!(fds.is_empty());
+    }
+
+    // Graceful shutdown via SIGTERM.
+    kill_process(sup_pid, Signal::TERM).unwrap();
+    wait_child_success(sup_pid);
+
+    let mut raw_stats = [0u8; 32];
+    read_exact(&stats_r, &mut raw_stats);
+    let stats = decode_stats(raw_stats);
+    assert_eq!(stats.accepted_connections, 3);
+    assert_eq!(stats.reaped_workers, 3);
+    assert_eq!(stats.timed_out_workers, 0);
+    assert!(
+        stats.poll_iterations < 50,
+        "supervisor busy-spun while saturated: {} poll iterations",
+        stats.poll_iterations
+    );
+    assert!(!sock_path.exists(), "self-bound socket must be unlinked");
+}
+
+fn test_sigchld_coalescing_and_zero_zombies() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("coalesce.sock");
+    let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
+    let (stats_r, stats_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+
+    let sup_pid = match fork_process().unwrap() {
+        ForkResult::Child => {
+            drop(stats_r);
+            let opts = SupervisorOptions {
+                max_workers: 8,
+                worker_timeout: Duration::from_secs(5),
+                shutdown_grace: Duration::from_secs(2),
+            };
+            let mut handler = |cfd: OwnedFd| -> i32 {
+                send_with_fds(&cfd, b"fast", &[]).unwrap();
+                0
+            };
+            let stats = run_supervisor(listener, opts, &mut handler).unwrap();
+            write_all(&stats_w, &encode_stats(stats));
+            exit_immediately(0);
+        }
+        ForkResult::Parent(pid) => pid,
+    };
+
+    drop((listener, stats_w));
+
+    // Burst 3 waves of 8 concurrent connections (24 total) to trigger SIGCHLD coalescing.
+    for _wave in 0..3 {
+        let clients: Vec<OwnedFd> = (0..8).map(|_| connect_seqpacket(&sock_path)).collect();
+        for c in &clients {
+            let (payload, fds) = recv_with_fds(c, 64, 0).unwrap();
+            assert_eq!(payload, b"fast");
+            assert!(fds.is_empty());
+        }
+    }
+
+    kill_process(sup_pid, Signal::TERM).unwrap();
+    wait_child_success(sup_pid);
+
+    let mut raw_stats = [0u8; 32];
+    read_exact(&stats_r, &mut raw_stats);
+    let stats = decode_stats(raw_stats);
+    assert_eq!(stats.accepted_connections, 24);
+    assert_eq!(stats.reaped_workers, 24);
+    assert_eq!(stats.timed_out_workers, 0);
+    assert!(!sock_path.exists());
+}
+
+fn test_stalled_worker_sigkill_watchdog() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("watchdog.sock");
+    let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
+
+    let (stalled_pid_r, stalled_pid_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    let (never_close_r, _never_close_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    let (stats_r, stats_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+
+    let sup_pid = match fork_process().unwrap() {
+        ForkResult::Child => {
+            drop((stalled_pid_r, _never_close_w, stats_r));
+            let opts = SupervisorOptions {
+                max_workers: 1,
+                worker_timeout: Duration::from_millis(150),
+                shutdown_grace: Duration::from_secs(2),
+            };
+            let mut handler = |cfd: OwnedFd| -> i32 {
+                let (req, _) = recv_with_fds(&cfd, 64, 0).unwrap();
+                if req == b"stall" {
+                    let my_pid = getpid().as_raw_nonzero().get();
+                    write_all(&stalled_pid_w, &my_pid.to_le_bytes());
+                    // Block forever until supervisor's monotonic watchdog sends SIGKILL.
+                    let mut buf = [0u8; 1];
+                    let _ = io::read(&never_close_r, &mut buf);
+                    0
+                } else {
+                    send_with_fds(&cfd, b"pong", &[]).unwrap();
+                    0
+                }
+            };
+            let stats = run_supervisor(listener, opts, &mut handler).unwrap();
+            write_all(&stats_w, &encode_stats(stats));
+            exit_immediately(0);
+        }
+        ForkResult::Parent(pid) => pid,
+    };
+
+    drop((listener, stalled_pid_w, never_close_r, stats_w));
+
+    // Launch stalled worker.
+    let c_stall = connect_seqpacket(&sock_path);
+    send_with_fds(&c_stall, b"stall", &[]).unwrap();
+
+    // Confirm stalled worker entered handler and is blocked.
+    let mut pid_bytes = [0u8; 4];
+    read_exact(&stalled_pid_r, &mut pid_bytes);
+    let stalled_pid = i32::from_le_bytes(pid_bytes);
+    assert!(stalled_pid > 0);
+
+    // Watchdog kills stalled worker on deadline -> client sees PeerClosed.
+    let err = recv_with_fds(&c_stall, 64, 0).unwrap_err();
+    assert_eq!(err, SockRecvError::PeerClosed);
+
+    // Immediately connect another client; with max_workers = 1, succeeding proves the killed
+    // worker was reaped and its slot was freed (no zombie leak).
+    let c_ok = connect_seqpacket(&sock_path);
+    send_with_fds(&c_ok, b"ping", &[]).unwrap();
+    let (reply, _) = recv_with_fds(&c_ok, 64, 0).unwrap();
+    assert_eq!(reply, b"pong");
+
+    kill_process(sup_pid, Signal::TERM).unwrap();
+    wait_child_success(sup_pid);
+
+    let mut raw_stats = [0u8; 32];
+    read_exact(&stats_r, &mut raw_stats);
+    let stats = decode_stats(raw_stats);
+    assert_eq!(stats.accepted_connections, 2);
+    assert_eq!(stats.reaped_workers, 2);
+    assert_eq!(stats.timed_out_workers, 1);
+    assert!(!sock_path.exists());
+}
+
+fn test_graceful_shutdown_sigterm_and_panic_isolation() {
+    let tmp = TempDir::new().unwrap();
+
+    // Case A: Self-bound socket is unlinked on SIGTERM, and worker panic is isolated via catch_unwind.
+    let bound_path = tmp.path().join("bound.sock");
+    let bound_listener = bind_seqpacket_listener(&bound_path, 0o600).unwrap();
+
+    let sup_bound = match fork_process().unwrap() {
+        ForkResult::Child => {
+            let opts = SupervisorOptions {
+                max_workers: 2,
+                worker_timeout: Duration::from_secs(5),
+                shutdown_grace: Duration::from_secs(2),
+            };
+            let mut handler = |cfd: OwnedFd| -> i32 {
+                let (req, _) = recv_with_fds(&cfd, 64, 0).unwrap();
+                if req == b"panic" {
+                    std::panic::set_hook(Box::new(|_| {}));
+                    panic!("simulated worker panic");
+                }
+                send_with_fds(&cfd, b"ready", &[]).unwrap();
+                0
+            };
+            let _ = run_supervisor(bound_listener, opts, &mut handler).unwrap();
+            exit_immediately(0);
+        }
+        ForkResult::Parent(pid) => pid,
+    };
+    drop(bound_listener);
+
+    // Panic in worker 1 must not harm supervisor; worker 2 still succeeds immediately.
+    let c_panic = connect_seqpacket(&bound_path);
+    send_with_fds(&c_panic, b"panic", &[]).unwrap();
+    assert_eq!(
+        recv_with_fds(&c_panic, 64, 0).unwrap_err(),
+        SockRecvError::PeerClosed
+    );
+
+    let c_probe = connect_seqpacket(&bound_path);
+    send_with_fds(&c_probe, b"hello", &[]).unwrap();
+    assert_eq!(recv_with_fds(&c_probe, 64, 0).unwrap().0, b"ready");
+
+    // Supervisor has definitely initialized SignalFd; SIGTERM triggers clean exit + unlink.
+    kill_process(sup_bound, Signal::TERM).unwrap();
+    wait_child_success(sup_bound);
+    assert!(
+        !bound_path.exists(),
+        "self-bound socket must be unlinked on SIGTERM"
+    );
+
+    // Case B: Systemd-activated listener MUST NOT be unlinked on SIGTERM.
+    let sd_path = tmp.path().join("systemd.sock");
+    let sd_fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    bind(&sd_fd, &SocketAddrUnix::new(&sd_path).unwrap()).unwrap();
+    listen(&sd_fd, 16).unwrap();
+    let sd_listener = ListenerSocket::Systemd(sd_fd);
+
+    let sup_sd = match fork_process().unwrap() {
+        ForkResult::Child => {
+            let opts = SupervisorOptions {
+                max_workers: 2,
+                worker_timeout: Duration::from_secs(5),
+                shutdown_grace: Duration::from_secs(2),
+            };
+            let mut handler = |cfd: OwnedFd| -> i32 {
+                send_with_fds(&cfd, b"sd-ok", &[]).unwrap();
+                0
+            };
+            let _ = run_supervisor(sd_listener, opts, &mut handler).unwrap();
+            exit_immediately(0);
+        }
+        ForkResult::Parent(pid) => pid,
+    };
+    drop(sd_listener);
+
+    let c_sd = connect_seqpacket(&sd_path);
+    assert_eq!(recv_with_fds(&c_sd, 64, 0).unwrap().0, b"sd-ok");
+
+    kill_process(sup_sd, Signal::TERM).unwrap();
+    wait_child_success(sup_sd);
+    assert!(
+        sd_path.exists(),
+        "systemd-activated socket path must NOT be unlinked by daemon"
+    );
+}
+
+fn test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("daemon.sock");
+
+    // Capture current umask cleanly (single-threaded binary) and assert restoration.
+    let initial_umask = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    let _ = rustix::process::umask(initial_umask);
+
+    let listener = bind_seqpacket_listener(&sock_path, 0o660).unwrap();
+    assert_eq!(listener.bound_path(), Some(sock_path.as_path()));
+    let mode = fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o660);
+    let after_umask = rustix::process::umask(initial_umask);
+    assert_eq!(
+        after_umask, initial_umask,
+        "bind_seqpacket_listener must restore previous umask"
+    );
+    drop(listener);
+
+    // Stale socket file is cleanly unlinked and re-bound.
+    let listener2 = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
+    let mode2 = fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode2, 0o600);
+    drop(listener2);
+
+    // Regular file at target path is NEVER unlinked (fails closed with EEXIST).
+    let reg_path = tmp.path().join("important.txt");
+    fs::write(&reg_path, b"keep").unwrap();
+    assert_eq!(
+        bind_seqpacket_listener(&reg_path, 0o666).err(),
+        Some(Errno::EXIST)
+    );
+    assert_eq!(fs::read(&reg_path).unwrap(), b"keep");
+}
+
+fn test_daemon_binary_cli_fail_fast() {
+    let bin = env!("CARGO_BIN_EXE_idmap-overlayd");
+
+    // 1. --version exits 0 with binary name.
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    let stdout = String::from_utf8_lossy(&ver.stdout);
+    assert!(stdout.contains("idmap-overlayd"));
+
+    // 2. Missing --allow-root exits with code 2 and explicit stderr diagnostic.
+    let missing = Command::new(bin)
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_err.contains("--allow-root"),
+        "expected --allow-root diagnostic, got: {missing_err}"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let allow_dir = tmp.path().join("allow");
+    let mp_ok = tmp.path().join("mp_ok");
+    let mp_bad = tmp.path().join("mp_bad");
+    fs::create_dir(&allow_dir).unwrap();
+    fs::create_dir(&mp_ok).unwrap();
+    fs::create_dir(&mp_bad).unwrap();
+    fs::set_permissions(&mp_ok, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&mp_bad, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 3. 0700 --priv-mp rejected with 0111 traversal-bit diagnostic.
+    let bad_mp = Command::new(bin)
+        .args([
+            "--allow-root",
+            allow_dir.to_str().unwrap(),
+            "--priv-mp",
+            mp_bad.to_str().unwrap(),
+            "--socket",
+            tmp.path().join("unused.sock").to_str().unwrap(),
+        ])
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .output()
+        .unwrap();
+    assert_eq!(bad_mp.status.code(), Some(2));
+    let bad_mp_err = String::from_utf8_lossy(&bad_mp.stderr);
+    assert!(
+        bad_mp_err.contains("0111"),
+        "expected 0111 traversal-bit diagnostic, got: {bad_mp_err}"
+    );
+    assert!(
+        !tmp.path().join("unused.sock").exists(),
+        "failed startup must not leave a bound socket behind"
+    );
+
+    // 4. Valid 0755 --allow-root & --priv-mp but neither LISTEN_FDS nor --socket exits 2 with
+    //    the exact missing-socket diagnostic (not a priv-mp failure).
+    let no_sock = Command::new(bin)
+        .args([
+            "--allow-root",
+            allow_dir.to_str().unwrap(),
+            "--priv-mp",
+            mp_ok.to_str().unwrap(),
+        ])
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .output()
+        .unwrap();
+    assert_eq!(no_sock.status.code(), Some(2));
+    let no_sock_err = String::from_utf8_lossy(&no_sock.stderr);
+    assert!(
+        no_sock_err.contains("LISTEN_FDS") && no_sock_err.contains("--socket"),
+        "expected missing LISTEN_FDS/--socket diagnostic, got: {no_sock_err}"
+    );
+
+    // 5. Malformed LISTEN_FDS fails closed with exit code 2 and LISTEN_FDS diagnostic.
+    let bad_sd = Command::new(bin)
+        .args([
+            "--allow-root",
+            allow_dir.to_str().unwrap(),
+            "--priv-mp",
+            mp_ok.to_str().unwrap(),
+        ])
+        .env_remove("LISTEN_PID")
+        .env("LISTEN_FDS", "notanumber")
+        .output()
+        .unwrap();
+    assert_eq!(bad_sd.status.code(), Some(2));
+    let bad_sd_err = String::from_utf8_lossy(&bad_sd.stderr);
+    assert!(
+        bad_sd_err.contains("LISTEN_FDS"),
+        "expected malformed LISTEN_FDS diagnostic, got: {bad_sd_err}"
+    );
+}
+
+fn main() {
+    test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore();
+    test_backpressure_max_workers_saturation();
+    test_sigchld_coalescing_and_zero_zombies();
+    test_stalled_worker_sigkill_watchdog();
+    test_graceful_shutdown_sigterm_and_panic_isolation();
+    test_daemon_binary_cli_fail_fast();
+    println!("supervisor_seam: all 6 single-threaded supervisor/daemon tests passed");
+}
