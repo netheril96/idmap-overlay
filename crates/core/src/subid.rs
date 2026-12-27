@@ -1,0 +1,482 @@
+use std::error::Error;
+use std::fmt;
+
+use crate::ids::{HostId, HostUid, IdRange, RangeError, parse_strict_u32};
+
+/// Error returned while parsing `/etc/subuid` or `/etc/subgid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubidError {
+    /// The peer's primary ID was invalid (e.g. `u32::MAX`).
+    InvalidPrimaryId { id: u32, source: RangeError },
+    /// A line matching the peer in `/etc/subuid` or `/etc/subgid` was malformed.
+    MalformedLine { line: usize, reason: SubidLineError },
+}
+
+/// Specific reason a peer-matching `/etc/sub{u,g}id` line was rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubidLineError {
+    /// Line did not have exactly three `:`-separated fields (`name:start:count`).
+    WrongFieldCount,
+    /// Subordinate range start was not a valid unsigned 32-bit decimal integer.
+    InvalidStart,
+    /// Subordinate range length was not a valid unsigned 32-bit decimal integer.
+    InvalidLength,
+    /// Subordinate range violated Linux ID range invariants (`len == 0` or `start + len > u32::MAX`).
+    InvalidRange(RangeError),
+}
+
+impl fmt::Display for SubidLineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongFieldCount => {
+                write!(
+                    f,
+                    "expected exactly 3 colon-separated fields (user:start:len)"
+                )
+            }
+            Self::InvalidStart => write!(f, "invalid range start"),
+            Self::InvalidLength => write!(f, "invalid range length"),
+            Self::InvalidRange(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl fmt::Display for SubidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPrimaryId { id, source } => {
+                write!(f, "invalid primary host ID {id}: {source}")
+            }
+            Self::MalformedLine { line, reason } => {
+                write!(f, "malformed subid entry on line {line}: {reason}")
+            }
+        }
+    }
+}
+
+impl Error for SubidError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidPrimaryId { source, .. } => Some(source),
+            Self::MalformedLine {
+                reason: SubidLineError::InvalidRange(err),
+                ..
+            } => Some(err),
+            Self::MalformedLine { .. } => None,
+        }
+    }
+}
+
+/// Normalized set of host ID ranges authorized for an unprivileged peer (`{primary_id, 1}`
+/// union all matching `/etc/sub{u,g}id` entries), with host ID `0` unconditionally excluded.
+///
+/// Invariants enforced at construction:
+/// - Host ID `0` is never present in any stored interval (singleton `[0, 1)` is dropped and
+///   `[0, len)` with `len > 1` is trimmed to `[1, len)`).
+/// - Intervals are stored sorted, pairwise-disjoint, and non-adjacent (adjacent and
+///   overlapping entries are coalesced so containment queries across adjacent entries work
+///   in `O(log K)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedRanges<D: HostId> {
+    ranges: Vec<IdRange<D>>,
+}
+
+impl<D: HostId> AllowedRanges<D> {
+    /// Builds a normalized `AllowedRanges<D>`, unconditionally stripping host ID `0` and
+    /// sorting/merging overlapping or adjacent ranges.
+    #[must_use]
+    pub fn from_ranges(ranges: Vec<IdRange<D>>) -> Self {
+        let mut sanitized: Vec<IdRange<D>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if range.start().raw() == 0 {
+                let len = range.len();
+                if len > 1 {
+                    // Safe: start=1, len-1 >= 1, and 1 + (len - 1) == len <= u32::MAX.
+                    sanitized.push(IdRange::new_validated(D::from_raw(1), len - 1));
+                }
+            } else {
+                sanitized.push(range);
+            }
+        }
+        if sanitized.is_empty() {
+            return Self { ranges: sanitized };
+        }
+        sanitized.sort_unstable_by_key(|r| (r.start().raw(), r.end_exclusive()));
+        let mut merged: Vec<IdRange<D>> = Vec::with_capacity(sanitized.len());
+        for next in sanitized {
+            if let Some(prev) = merged.last_mut()
+                && u64::from(next.start().raw()) <= prev.end_exclusive()
+            {
+                let new_end = prev.end_exclusive().max(next.end_exclusive());
+                let new_len = (new_end - u64::from(prev.start().raw())) as u32;
+                *prev = IdRange::new_validated(prev.start(), new_len);
+                continue;
+            }
+            merged.push(next);
+        }
+        Self { ranges: merged }
+    }
+
+    /// Returns the sorted, coalesced, non-adjacent allowed intervals.
+    #[must_use]
+    pub fn ranges(&self) -> &[IdRange<D>] {
+        &self.ranges
+    }
+
+    /// Returns `true` if `id` is authorized.
+    #[must_use]
+    pub fn contains(&self, id: D) -> bool {
+        let idx = self.ranges.partition_point(|r| r.start() <= id);
+        if idx == 0 {
+            return false;
+        }
+        self.ranges[idx - 1].contains(id)
+    }
+
+    /// Returns `true` if every ID in `range` is authorized.
+    #[must_use]
+    pub fn contains_id_range(&self, range: IdRange<D>) -> bool {
+        let idx = self.ranges.partition_point(|r| r.start() <= range.start());
+        if idx == 0 {
+            return false;
+        }
+        // Because overlapping and adjacent ranges are merged at construction,
+        // a contiguous interval is covered by the union iff it is covered by a single
+        // merged interval.
+        self.ranges[idx - 1].contains_range(range)
+    }
+
+    /// Returns `true` if `[start, start + len)` is a valid non-empty ID range completely
+    /// covered by the authorized ranges.
+    #[must_use]
+    pub fn contains_range(&self, start: D, len: u32) -> bool {
+        IdRange::new(start, len).is_ok_and(|range| self.contains_id_range(range))
+    }
+}
+
+fn matches_peer_key(key: &str, peer_uid: HostUid, peer_username: Option<&str>) -> bool {
+    if let Some(username) = peer_username
+        && !username.is_empty()
+        && key == username
+    {
+        return true;
+    }
+    parse_strict_u32(key).is_some_and(|uid| uid == peer_uid.raw())
+}
+
+/// Parses `/etc/subuid` or `/etc/subgid` content for a peer identified strictly by `HostUid`.
+///
+/// Per `subuid(5)` and `subgid(5)`, both files are keyed by the peer's login name or numeric
+/// **UID** (never GID). `primary_id` (`cred.uid` for UIDs, `cred.gid` for GIDs) is always
+/// included as a singleton range `{primary_id, 1}` alongside any matching subordinate ranges.
+///
+/// Blank lines and `#` comment lines are ignored. Lines matching other users are skipped.
+/// Any malformed line matching the peer fails closed with `SubidError::MalformedLine`.
+pub fn parse_subid_ranges<D: HostId>(
+    peer_uid: HostUid,
+    peer_username: Option<&str>,
+    primary_id: D,
+    content: &str,
+) -> Result<AllowedRanges<D>, SubidError> {
+    let primary_range =
+        IdRange::single(primary_id).map_err(|source| SubidError::InvalidPrimaryId {
+            id: primary_id.raw(),
+            source,
+        })?;
+
+    let mut ranges = vec![primary_range];
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let mut parts = line.split(':');
+        let key = parts.next().unwrap_or("");
+        if !matches_peer_key(key, peer_uid, peer_username) {
+            continue;
+        }
+
+        let Some(start_str) = parts.next() else {
+            return Err(SubidError::MalformedLine {
+                line: line_no,
+                reason: SubidLineError::WrongFieldCount,
+            });
+        };
+        let Some(len_str) = parts.next() else {
+            return Err(SubidError::MalformedLine {
+                line: line_no,
+                reason: SubidLineError::WrongFieldCount,
+            });
+        };
+        if parts.next().is_some() {
+            return Err(SubidError::MalformedLine {
+                line: line_no,
+                reason: SubidLineError::WrongFieldCount,
+            });
+        }
+
+        let start = parse_strict_u32(start_str).ok_or(SubidError::MalformedLine {
+            line: line_no,
+            reason: SubidLineError::InvalidStart,
+        })?;
+        let len = parse_strict_u32(len_str).ok_or(SubidError::MalformedLine {
+            line: line_no,
+            reason: SubidLineError::InvalidLength,
+        })?;
+
+        let range =
+            IdRange::new(D::from_raw(start), len).map_err(|err| SubidError::MalformedLine {
+                line: line_no,
+                reason: SubidLineError::InvalidRange(err),
+            })?;
+        ranges.push(range);
+    }
+
+    Ok(AllowedRanges::from_ranges(ranges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::HostGid;
+
+    #[test]
+    fn subgid_lookup_keyed_by_host_uid_when_uid_differs_from_gid() {
+        // Peer has uid=1001, gid=2002. /etc/subgid is keyed by uid (1001 or "ext"), NOT gid (2002).
+        let subgid = "\
+2002:900000:65536
+1001:165536:65536
+";
+        let allowed =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostGid(2002), subgid).unwrap();
+
+        // Primary GID 2002 is included
+        assert!(allowed.contains(HostGid(2002)));
+        assert!(allowed.contains_range(HostGid(2002), 1));
+        assert!(!allowed.contains(HostGid(1001)));
+
+        // Subordinate GID range from uid=1001 entry is included
+        assert!(allowed.contains_range(HostGid(165536), 65536));
+
+        // Entry keyed by "2002" (peer's GID, not UID) MUST NOT be granted
+        assert!(!allowed.contains(HostGid(900000)));
+        assert!(!allowed.contains_range(HostGid(900000), 1));
+    }
+
+    #[test]
+    fn matches_both_username_and_numeric_uid_and_merges_adjacent_ranges() {
+        let content = "\
+# comment line
+   # indented comment
+
+ext:165536:65536\r\n\
+other:100000:65536\n\
+1001:231072:65536\r\n\
+ext:1002:10\n\
+";
+        let allowed =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostUid(1001), content).unwrap();
+
+        // 1001 (primary) + 1002..1012 merge into [1001, 1012) (len 11)
+        assert!(allowed.contains_range(HostUid(1001), 11));
+        assert!(!allowed.contains(HostUid(1012)));
+
+        // 165536..231072 + 231072..296608 merge into [165536, 296608) (len 131072)
+        assert!(allowed.contains_range(HostUid(165536), 131072));
+        // Span crossing the boundary between the two adjacent subid entries works!
+        assert!(allowed.contains_range(HostUid(231070), 10));
+        assert!(!allowed.contains(HostUid(165535)));
+        assert!(!allowed.contains(HostUid(296608)));
+
+        // Unrelated user's range excluded
+        assert!(!allowed.contains(HostUid(100000)));
+
+        // Verify normalized merged representation
+        assert_eq!(
+            allowed.ranges(),
+            &[
+                IdRange::new(HostUid(1001), 11).unwrap(),
+                IdRange::new(HostUid(165536), 131072).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn handles_empty_content_and_utf8_bom() {
+        let empty = parse_subid_ranges(HostUid(1001), None, HostUid(1001), "").unwrap();
+        assert_eq!(empty.ranges(), &[IdRange::single(HostUid(1001)).unwrap()]);
+
+        let with_bom = "\u{FEFF}ext:165536:65536\n";
+        let parsed =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostUid(1001), with_bom).unwrap();
+        assert!(parsed.contains_range(HostUid(165536), 65536));
+    }
+
+    #[test]
+    fn unrelated_malformed_lines_do_not_break_peer() {
+        let content = "\
+baduser:notanumber:65536
+corruptlinewithoutcolons
+another:1000:0
+overflow:4294967295:10
+ext:165536:65536
+";
+        let allowed =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostUid(1001), content).unwrap();
+        assert!(allowed.contains_range(HostUid(165536), 65536));
+    }
+
+    #[test]
+    fn malformed_lines_matching_peer_fail_closed() {
+        let cases = [
+            ("ext\n", SubidLineError::WrongFieldCount),
+            ("ext:165536\n", SubidLineError::WrongFieldCount),
+            ("ext:165536:65536:extra\n", SubidLineError::WrongFieldCount),
+            ("ext:165536:65536:\n", SubidLineError::WrongFieldCount),
+            ("ext:abc:65536\n", SubidLineError::InvalidStart),
+            ("ext:+165536:65536\n", SubidLineError::InvalidStart),
+            ("ext:-1:65536\n", SubidLineError::InvalidStart),
+            ("ext: 165536:65536\n", SubidLineError::InvalidStart),
+            ("ext:165536:abc\n", SubidLineError::InvalidLength),
+            ("ext:165536:65536 \n", SubidLineError::InvalidLength),
+            (
+                "ext:165536:0\n",
+                SubidLineError::InvalidRange(RangeError::ZeroLength),
+            ),
+            (
+                "1001:4294967295:1\n",
+                SubidLineError::InvalidRange(RangeError::OutOfBounds {
+                    start: u32::MAX,
+                    len: 1,
+                }),
+            ),
+            (
+                "ext:4294967290:10\n",
+                SubidLineError::InvalidRange(RangeError::OutOfBounds {
+                    start: 4_294_967_290,
+                    len: 10,
+                }),
+            ),
+        ];
+
+        for (content, expected) in cases {
+            let err = parse_subid_ranges(HostUid(1001), Some("ext"), HostUid(1001), content)
+                .expect_err(&format!("expected failure for {content:?}"));
+            assert_eq!(
+                err,
+                SubidError::MalformedLine {
+                    line: 1,
+                    reason: expected,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_u32_max_subid_entry_and_invalid_primary_id() {
+        let content = "ext:4294967294:1\n";
+        let allowed =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostUid(1001), content).unwrap();
+        assert!(allowed.contains(HostUid(u32::MAX - 1)));
+        assert!(!allowed.contains(HostUid(u32::MAX)));
+        assert!(!allowed.contains_range(HostUid(u32::MAX - 1), 2));
+        assert!(!allowed.contains_range(HostUid(1001), 0));
+
+        assert!(matches!(
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostUid(u32::MAX), ""),
+            Err(SubidError::InvalidPrimaryId { id: u32::MAX, .. })
+        ));
+    }
+
+    #[test]
+    fn host_zero_is_unconditionally_stripped_from_allowed_ranges() {
+        // primary_id == 0 (e.g. cred.gid == 0) with no subids -> empty AllowedRanges
+        let only_zero = parse_subid_ranges(HostUid(1001), Some("ext"), HostGid(0), "").unwrap();
+        assert!(only_zero.ranges().is_empty());
+        assert!(!only_zero.contains(HostGid(0)));
+        assert!(!only_zero.contains_range(HostGid(0), 1));
+
+        // subid entry `ext:0:1` dropped cleanly
+        let zero_len_one =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostGid(0), "ext:0:1\n").unwrap();
+        assert!(zero_len_one.ranges().is_empty());
+        assert!(!zero_len_one.contains(HostGid(0)));
+
+        // subid entry `ext:0:1000` trimmed to [1, 1000) (len 999)
+        let zero_len_1000 =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostGid(1001), "ext:0:1000\n").unwrap();
+        assert!(!zero_len_1000.contains(HostGid(0)));
+        assert!(!zero_len_1000.contains_range(HostGid(0), 1000));
+        assert!(zero_len_1000.contains_range(HostGid(1), 999));
+        assert!(!zero_len_1000.contains(HostGid(1000)));
+        assert!(zero_len_1000.contains(HostGid(1001)));
+        assert_eq!(
+            zero_len_1000.ranges(),
+            &[
+                IdRange::new(HostGid(1), 999).unwrap(),
+                IdRange::single(HostGid(1001)).unwrap(),
+            ]
+        );
+
+        // Full-range `ext:0:4294967295` (u32::MAX) trimmed to [1, u32::MAX) without overflow/underflow
+        let full_from_zero =
+            parse_subid_ranges(HostUid(1001), Some("ext"), HostGid(0), "ext:0:4294967295\n")
+                .unwrap();
+        assert!(!full_from_zero.contains(HostGid(0)));
+        assert!(full_from_zero.contains(HostGid(1)));
+        assert!(full_from_zero.contains(HostGid(u32::MAX - 1)));
+        assert!(!full_from_zero.contains(HostGid(u32::MAX)));
+        assert_eq!(
+            full_from_zero.ranges(),
+            &[IdRange::new(HostGid(1), u32::MAX - 1).unwrap()]
+        );
+    }
+
+    #[test]
+    fn handles_none_and_empty_peer_username() {
+        let content = "\
+:165536:65536
+ext:231072:65536
+1001:300000:65536
+";
+        // peer_username = None: numeric UID matches, username and empty-key lines do not
+        let none_user = parse_subid_ranges(HostUid(1001), None, HostUid(1001), content).unwrap();
+        assert!(none_user.contains_range(HostUid(300000), 65536));
+        assert!(!none_user.contains(HostUid(165536)));
+        assert!(!none_user.contains(HostUid(231072)));
+
+        // peer_username = Some(""): empty-key line `:165536:65536` MUST NOT match
+        let empty_user =
+            parse_subid_ranges(HostUid(1001), Some(""), HostUid(1001), content).unwrap();
+        assert!(empty_user.contains_range(HostUid(300000), 65536));
+        assert!(!empty_user.contains(HostUid(165536)));
+        assert!(!empty_user.contains(HostUid(231072)));
+    }
+
+    #[test]
+    fn from_ranges_merges_overlapping_duplicate_and_nested_intervals() {
+        let allowed = AllowedRanges::from_ranges(vec![
+            IdRange::new(HostUid(100), 100).unwrap(), // [100, 200)
+            IdRange::new(HostUid(120), 30).unwrap(),  // [120, 150) nested
+            IdRange::new(HostUid(100), 100).unwrap(), // [100, 200) duplicate
+            IdRange::new(HostUid(180), 40).unwrap(),  // [180, 220) overlapping
+            IdRange::new(HostUid(0), 10).unwrap(),    // [0, 10) -> trimmed to [1, 10)
+            IdRange::new(HostUid(10), 5).unwrap(),    // [10, 15) adjacent to trimmed [1, 10)
+        ]);
+        assert_eq!(
+            allowed.ranges(),
+            &[
+                IdRange::new(HostUid(1), 14).unwrap(),
+                IdRange::new(HostUid(100), 120).unwrap(),
+            ]
+        );
+        assert!(!allowed.contains(HostUid(0)));
+        assert!(allowed.contains_range(HostUid(1), 14));
+        assert!(allowed.contains_range(HostUid(100), 120));
+        assert!(!allowed.contains(HostUid(220)));
+    }
+}
