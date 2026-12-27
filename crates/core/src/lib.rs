@@ -2,5 +2,8 @@
 
 pub mod compose;
 pub mod ids;
+pub mod options;
+pub mod path_policy;
 pub mod proc_map;
+pub mod proto;
 pub mod subid;
