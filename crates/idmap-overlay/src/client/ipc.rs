@@ -1,0 +1,513 @@
+//! Daemon IPC path for idmapped mounts (`MappingMode::Idmapped`): canonicalizes Podman
+//! `l/<SHORTID>` symlinks, opens layer directories with `O_PATH | O_DIRECTORY | O_NOFOLLOW |
+//! O_CLOEXEC`, exchanges `MountRequestWire` / `MountResponseWire` over `AF_UNIX` `SOCK_SEQPACKET`,
+//! and attaches the returned `ovl_mntfd` via `move_mount`.
+
+use std::fs;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+
+use idmap_overlay_core::options::{IdmapSpec, OverlayMountSpec};
+use idmap_overlay_core::proto::{
+    MAX_RESPONSE_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
+};
+use rustix::fs::CWD;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+
+use crate::client::{ClientConfig, ClientError};
+use crate::sys::mount::{MoveMountFlags, move_mount};
+use crate::sys::openat2::open_dir_opath;
+use crate::sys::sock::{recv_with_fds, send_with_fds, set_socket_timeouts};
+
+fn canonicalize_and_open_dir(path: &Path, label: &str) -> Result<OwnedFd, ClientError> {
+    let canon = fs::canonicalize(path).map_err(|e| {
+        ClientError::Runtime(format!(
+            "failed to canonicalize {label} '{}': {e}",
+            path.display()
+        ))
+    })?;
+    open_dir_opath(&canon).map_err(|e| {
+        ClientError::Runtime(format!(
+            "failed to open {label} directory '{}': {e}",
+            canon.display()
+        ))
+    })
+}
+
+/// Opens all layer directories, sends the validated `MountRequestWire` + `SCM_RIGHTS` FDs to
+/// `idmap-overlayd`, and returns the detached overlay mount FD (`ovl_mntfd`) on success.
+pub(crate) fn request_mount_fd(
+    spec: &OverlayMountSpec,
+    idmap_spec: &IdmapSpec,
+    cfg: &ClientConfig,
+) -> Result<OwnedFd, ClientError> {
+    // Open all layer FDs locally BEFORE connecting so broken symlinks / non-dirs fail fast
+    // without touching the daemon socket.
+    let extra = match spec {
+        OverlayMountSpec::ReadOnly { .. } => 0,
+        OverlayMountSpec::ReadWrite { .. } => 2,
+    };
+    let mut layer_fds: Vec<OwnedFd> = Vec::with_capacity(spec.lowers().len() + extra);
+
+    for (idx, lower) in spec.lowers().iter().enumerate() {
+        layer_fds.push(canonicalize_and_open_dir(
+            lower,
+            &format!("lowerdir[{idx}]"),
+        )?);
+    }
+
+    let mode = match spec {
+        OverlayMountSpec::ReadOnly { .. } => WireOverlayMode::ReadOnly,
+        OverlayMountSpec::ReadWrite {
+            upper,
+            work,
+            volatile,
+            ..
+        } => {
+            layer_fds.push(canonicalize_and_open_dir(upper, "upperdir")?);
+            layer_fds.push(canonicalize_and_open_dir(work, "workdir")?);
+            WireOverlayMode::ReadWrite {
+                volatile: *volatile,
+            }
+        }
+    };
+
+    let n_lowers = u16::try_from(spec.lowers().len())
+        .map_err(|_| ClientError::InvalidUsage("lowerdir count exceeds u16".to_owned()))?;
+    let req = MountRequestWire::new(mode, n_lowers, idmap_spec.clone())
+        .map_err(|e| ClientError::InvalidUsage(format!("invalid mount request: {e}")))?;
+    let req_bytes = req.encode();
+
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| ClientError::Runtime(format!("socket(AF_UNIX, SOCK_SEQPACKET) failed: {e}")))?;
+
+    set_socket_timeouts(&sock, cfg.io_timeout)
+        .map_err(|e| ClientError::Runtime(format!("set socket timeouts failed: {e}")))?;
+
+    let addr = SocketAddrUnix::new(&cfg.socket_path).map_err(|e| {
+        ClientError::Runtime(format!(
+            "invalid daemon socket path '{}': {e}",
+            cfg.socket_path.display()
+        ))
+    })?;
+
+    connect(&sock, &addr).map_err(|e| {
+        ClientError::Runtime(format!(
+            "connect to idmap-overlayd '{}' failed: {e}",
+            cfg.socket_path.display()
+        ))
+    })?;
+
+    let borrowed_fds: Vec<BorrowedFd<'_>> = layer_fds.iter().map(AsFd::as_fd).collect();
+    send_with_fds(&sock, &req_bytes, &borrowed_fds)
+        .map_err(|e| ClientError::Runtime(format!("send mount request to daemon failed: {e}")))?;
+    // Close local layer FDs once the kernel has queued them on the socket.
+    drop(layer_fds);
+
+    let (resp_bytes, resp_fds) = recv_with_fds(&sock, MAX_RESPONSE_WIRE_BYTES, 1)
+        .map_err(|e| ClientError::Runtime(format!("receive daemon reply failed: {e}")))?;
+
+    let resp = MountResponseWire::decode(&resp_bytes)
+        .map_err(|e| ClientError::Runtime(format!("invalid daemon response frame: {e}")))?;
+
+    match resp {
+        MountResponseWire::Err { errno, message } => {
+            drop(resp_fds);
+            Err(ClientError::DaemonRejected { errno, message })
+        }
+        MountResponseWire::Ok => {
+            if resp_fds.len() != 1 {
+                drop(resp_fds);
+                return Err(ClientError::Runtime(
+                    "protocol error: daemon returned Ok without an overlay mount FD".to_owned(),
+                ));
+            }
+            let ovl_mntfd = resp_fds
+                .into_iter()
+                .next()
+                .expect("verified resp_fds.len() == 1");
+            Ok(ovl_mntfd)
+        }
+    }
+}
+
+/// Requests an idmapped `overlayfs` mount FD from `idmap-overlayd` and attaches it onto `target`.
+pub fn mount_via_daemon(
+    spec: &OverlayMountSpec,
+    idmap_spec: &IdmapSpec,
+    target: &Path,
+    cfg: &ClientConfig,
+) -> Result<(), ClientError> {
+    let ovl_mntfd = request_mount_fd(spec, idmap_spec, cfg)?;
+
+    move_mount(
+        &ovl_mntfd,
+        c"",
+        CWD,
+        target,
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+    .map_err(|e| {
+        ClientError::Runtime(format!(
+            "move_mount(ovl_mntfd -> '{}') failed: {e}",
+            target.display()
+        ))
+    })?;
+    drop(ovl_mntfd);
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::thread;
+    use std::time::Duration;
+
+    use idmap_overlay_core::ids::{
+        ContainerGid, ContainerUid, PauseGid, PauseUid, PodmanMapExtent,
+    };
+    use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
+    use idmap_overlay_core::proto::MAX_REQUEST_WIRE_BYTES;
+    use rustix::fs::fstat;
+    use rustix::io::Errno;
+    use rustix::net::{accept_with, bind, listen};
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn sample_idmap_spec() -> IdmapSpec {
+        IdmapSpec::new(
+            vec![
+                PodmanMapExtent::new(ContainerUid(0), PauseUid(1), 1001).unwrap(),
+                PodmanMapExtent::new(ContainerUid(1001), PauseUid(0), 1).unwrap(),
+            ],
+            vec![PodmanMapExtent::new(ContainerGid(0), PauseGid(1), 1001).unwrap()],
+        )
+        .unwrap()
+    }
+
+    fn bind_mock_server(sock_path: &Path) -> OwnedFd {
+        let lfd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        bind(&lfd, &SocketAddrUnix::new(sock_path).unwrap()).unwrap();
+        listen(&lfd, 4).unwrap();
+        lfd
+    }
+
+    #[test]
+    fn request_mount_fd_canonicalizes_symlinks_and_receives_fd_on_ok() {
+        let tmp = TempDir::new().unwrap();
+        let sock_path = tmp.path().join("mock.sock");
+        let lfd = bind_mock_server(&sock_path);
+
+        let real_l1 = tmp.path().join("layers/l1/diff");
+        let real_l2 = tmp.path().join("layers/l2/diff");
+        let upper = tmp.path().join("ctr/diff");
+        let work = tmp.path().join("ctr/work");
+        let links_dir = tmp.path().join("l");
+        fs::create_dir_all(&real_l1).unwrap();
+        fs::create_dir_all(&real_l2).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&links_dir).unwrap();
+
+        let sym_l1 = links_dir.join("SHORT1");
+        let sym_l2 = links_dir.join("SHORT2");
+        symlink(&real_l1, &sym_l1).unwrap();
+        symlink(&real_l2, &sym_l2).unwrap();
+
+        let expected_ids: Vec<(u64, u64)> = [&real_l1, &real_l2, &upper, &work]
+            .iter()
+            .map(|p| {
+                let st = fstat(open_dir_opath(*p).unwrap()).unwrap();
+                (st.st_dev, st.st_ino)
+            })
+            .collect();
+
+        let idmaps = sample_idmap_spec();
+        let expected_idmaps = idmaps.clone();
+
+        let server = thread::spawn(move || {
+            let conn = accept_with(&lfd, SocketFlags::CLOEXEC).unwrap();
+            let (payload, fds) =
+                recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            let req = MountRequestWire::decode(&payload).unwrap();
+            assert_eq!(req.mode(), WireOverlayMode::ReadWrite { volatile: true });
+            assert_eq!(req.n_lowers(), 2);
+            assert_eq!(req.idmaps(), &expected_idmaps);
+            assert_eq!(fds.len(), 4);
+
+            let received_ids: Vec<(u64, u64)> = fds
+                .iter()
+                .map(|fd| {
+                    let st = fstat(fd).unwrap();
+                    (st.st_dev, st.st_ino)
+                })
+                .collect();
+            assert_eq!(received_ids, expected_ids);
+
+            // Send back a recognizable pipe read FD as mock `ovl_mntfd`.
+            let (r, w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+            rustix::io::write(&w, b"mock-mntfd").unwrap();
+            let ok_bytes = MountResponseWire::Ok.encode().unwrap();
+            send_with_fds(&conn, &ok_bytes, &[r.as_fd()]).unwrap();
+        });
+
+        let spec = OverlayMountSpec::ReadWrite {
+            lowers: NonEmptyVec::new(vec![sym_l1, sym_l2]).unwrap(),
+            upper,
+            work,
+            volatile: true,
+        };
+        let cfg = ClientConfig {
+            socket_path: sock_path,
+            io_timeout: Duration::from_secs(2),
+        };
+
+        let mntfd = request_mount_fd(&spec, &idmaps, &cfg).unwrap();
+        let mut buf = [0u8; 16];
+        let n = rustix::io::read(&mntfd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"mock-mntfd");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_mount_fd_rejects_broken_symlink_and_non_dir_before_connecting() {
+        let tmp = TempDir::new().unwrap();
+        let nonexistent_sock = tmp.path().join("does_not_exist.sock");
+        let cfg = ClientConfig {
+            socket_path: nonexistent_sock,
+            io_timeout: Duration::from_secs(2),
+        };
+        let idmaps = sample_idmap_spec();
+
+        // Broken symlink fails at canonicalize before connect().
+        let broken = tmp.path().join("broken_link");
+        symlink(tmp.path().join("missing_target"), &broken).unwrap();
+        let spec_broken = OverlayMountSpec::ReadOnly {
+            lowers: NonEmptyVec::singleton(broken),
+        };
+        let err = request_mount_fd(&spec_broken, &idmaps, &cfg).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.to_string().contains("canonicalize"),
+            "expected local canonicalize error, got: {err}"
+        );
+
+        // Regular file fails at open_dir_opath (ENOTDIR) before connect().
+        let file = tmp.path().join("regular_file");
+        fs::write(&file, b"hello").unwrap();
+        let spec_file = OverlayMountSpec::ReadOnly {
+            lowers: NonEmptyVec::singleton(file),
+        };
+        let err = request_mount_fd(&spec_file, &idmaps, &cfg).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.to_string().contains("open lowerdir[0]"),
+            "expected local open_dir_opath error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn request_mount_fd_handles_daemon_err_protocol_violations_and_disconnect() {
+        let tmp = TempDir::new().unwrap();
+        let layer = tmp.path().join("layer");
+        fs::create_dir(&layer).unwrap();
+        let spec = OverlayMountSpec::ReadOnly {
+            lowers: NonEmptyVec::singleton(layer),
+        };
+        let idmaps = sample_idmap_spec();
+
+        // 1. Daemon returns MountResponseWire::Err { errno: EPERM, message }
+        let sock1 = tmp.path().join("err.sock");
+        let lfd1 = bind_mock_server(&sock1);
+        let t1 = thread::spawn(move || {
+            let conn = accept_with(&lfd1, SocketFlags::CLOEXEC).unwrap();
+            let _ = recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            let resp =
+                MountResponseWire::err_truncated(Errno::PERM.raw_os_error(), "outside allow-root")
+                    .encode()
+                    .unwrap();
+            send_with_fds(&conn, &resp, &[]).unwrap();
+        });
+        let err1 = request_mount_fd(
+            &spec,
+            &idmaps,
+            &ClientConfig {
+                socket_path: sock1,
+                io_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err1,
+            ClientError::DaemonRejected {
+                errno: Errno::PERM.raw_os_error(),
+                message: "outside allow-root".to_owned(),
+            }
+        );
+        t1.join().unwrap();
+
+        // 2. Protocol violation: daemon returns Ok with 0 FDs
+        let sock2 = tmp.path().join("ok_no_fd.sock");
+        let lfd2 = bind_mock_server(&sock2);
+        let t2 = thread::spawn(move || {
+            let conn = accept_with(&lfd2, SocketFlags::CLOEXEC).unwrap();
+            let _ = recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            let ok = MountResponseWire::Ok.encode().unwrap();
+            send_with_fds(&conn, &ok, &[]).unwrap();
+        });
+        let err2 = request_mount_fd(
+            &spec,
+            &idmaps,
+            &ClientConfig {
+                socket_path: sock2,
+                io_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err2.exit_code(), 1);
+        assert!(err2.to_string().contains("without an overlay mount FD"));
+        t2.join().unwrap();
+
+        // 3. Protocol violation: daemon sends garbage bytes
+        let sock3 = tmp.path().join("bad_frame.sock");
+        let lfd3 = bind_mock_server(&sock3);
+        let t3 = thread::spawn(move || {
+            let conn = accept_with(&lfd3, SocketFlags::CLOEXEC).unwrap();
+            let _ = recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            send_with_fds(&conn, b"not-a-valid-frame", &[]).unwrap();
+        });
+        let err3 = request_mount_fd(
+            &spec,
+            &idmaps,
+            &ClientConfig {
+                socket_path: sock3,
+                io_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err3.exit_code(), 1);
+        assert!(err3.to_string().contains("invalid daemon response frame"));
+        t3.join().unwrap();
+
+        // 4. Daemon disconnects without replying
+        let sock4 = tmp.path().join("eof.sock");
+        let lfd4 = bind_mock_server(&sock4);
+        let t4 = thread::spawn(move || {
+            let conn = accept_with(&lfd4, SocketFlags::CLOEXEC).unwrap();
+            let _ = recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            drop(conn);
+        });
+        let err4 = request_mount_fd(
+            &spec,
+            &idmaps,
+            &ClientConfig {
+                socket_path: sock4,
+                io_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err4.exit_code(), 1);
+        assert!(err4.to_string().contains("peer closed"));
+        t4.join().unwrap();
+
+        // 5. Misbehaving daemon sends MountResponseWire::Err WITH an unexpected stray FD ->
+        //    client fails closed with DaemonRejected AND closes the stray FD.
+        let sock5 = tmp.path().join("err_with_fd.sock");
+        let lfd5 = bind_mock_server(&sock5);
+        let (stray_r, stray_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let t5 = thread::spawn(move || {
+            let conn = accept_with(&lfd5, SocketFlags::CLOEXEC).unwrap();
+            let _ = recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            let resp =
+                MountResponseWire::err_truncated(Errno::ACCESS.raw_os_error(), "err with stray fd")
+                    .encode()
+                    .unwrap();
+            send_with_fds(&conn, &resp, &[stray_w.as_fd()]).unwrap();
+            drop(stray_w);
+        });
+        let err5 = request_mount_fd(
+            &spec,
+            &idmaps,
+            &ClientConfig {
+                socket_path: sock5,
+                io_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err5,
+            ClientError::DaemonRejected {
+                errno: Errno::ACCESS.raw_os_error(),
+                message: "err with stray fd".to_owned(),
+            }
+        );
+        t5.join().unwrap();
+        // Once all copies of `stray_w` are closed, `stray_r` reaches EOF (POLLHUP) immediately.
+        let wait = rustix::event::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        let mut pfd = [rustix::event::PollFd::new(
+            &stray_r,
+            rustix::event::PollFlags::IN,
+        )];
+        assert_eq!(rustix::event::poll(&mut pfd, Some(&wait)).unwrap(), 1);
+        assert!(
+            pfd[0].revents().contains(rustix::event::PollFlags::HUP),
+            "stray FD received with MountResponseWire::Err was not closed"
+        );
+        assert_eq!(rustix::io::read(&stray_r, &mut [0u8; 1]).unwrap(), 0);
+
+        // 6. Misbehaving daemon sends MountResponseWire::Ok WITH 2 FDs -> recv_with_fds rejects
+        //    TooManyFds and closes BOTH received FDs.
+        let sock6 = tmp.path().join("ok_two_fds.sock");
+        let lfd6 = bind_mock_server(&sock6);
+        let (r_a, w_a) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let (r_b, w_b) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let t6 = thread::spawn(move || {
+            let conn = accept_with(&lfd6, SocketFlags::CLOEXEC).unwrap();
+            let _ = recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            let ok = MountResponseWire::Ok.encode().unwrap();
+            send_with_fds(&conn, &ok, &[w_a.as_fd(), w_b.as_fd()]).unwrap();
+            drop((w_a, w_b));
+        });
+        let err6 = request_mount_fd(
+            &spec,
+            &idmaps,
+            &ClientConfig {
+                socket_path: sock6,
+                io_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err6.exit_code(), 1);
+        assert!(
+            err6.to_string().contains("exceeding maximum 1"),
+            "expected TooManyFds error, got: {err6}"
+        );
+        t6.join().unwrap();
+        for r in [&r_a, &r_b] {
+            let mut pfd = [rustix::event::PollFd::new(r, rustix::event::PollFlags::IN)];
+            assert_eq!(rustix::event::poll(&mut pfd, Some(&wait)).unwrap(), 1);
+            assert!(
+                pfd[0].revents().contains(rustix::event::PollFlags::HUP),
+                "excess FD received with MountResponseWire::Ok was not closed"
+            );
+            assert_eq!(rustix::io::read(r, &mut [0u8; 1]).unwrap(), 0);
+        }
+    }
+}

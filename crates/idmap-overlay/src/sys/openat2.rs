@@ -9,12 +9,12 @@ use idmap_overlay_core::path_policy::RelPath;
 use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};
 use rustix::io;
 
-/// Opens an existing directory with `O_PATH | O_DIRECTORY | O_CLOEXEC`.
+/// Opens an existing directory with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
 pub fn open_dir_opath<P: rustix::path::Arg>(path: P) -> io::Result<OwnedFd> {
     fs::openat(
         CWD,
         path,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
 }
@@ -128,10 +128,16 @@ mod tests {
             openat2_dir_beneath(&root_fd, &RelPath::parse("link/sub").unwrap(), false).unwrap_err();
         assert_eq!(err, Errno::LOOP);
 
-        // Terminal symlink rejected with ELOOP.
+        // Terminal symlink rejected: openat2(RESOLVE_NO_SYMLINKS) returns ELOOP, while
+        // openat(O_PATH | O_DIRECTORY | O_NOFOLLOW) opens the symlink inode itself and fails
+        // the O_DIRECTORY check with ENOTDIR.
         let err =
             openat2_dir_beneath(&root_fd, &RelPath::parse("link").unwrap(), false).unwrap_err();
         assert_eq!(err, Errno::LOOP);
+        assert_eq!(
+            open_dir_opath(tmp.path().join("link")).unwrap_err(),
+            Errno::NOTDIR
+        );
 
         // Regular file rejected with ENOTDIR.
         let err = openat2_dir_beneath(&root_fd, &RelPath::parse("regular_file").unwrap(), false)
