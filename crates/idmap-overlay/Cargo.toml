@@ -16,5 +16,9 @@ tempfile = "3"
 name = "supervisor_seam"
 harness = false
 
+[[test]]
+name = "namespace_e2e"
+harness = false
+
 [lints]
 workspace = true

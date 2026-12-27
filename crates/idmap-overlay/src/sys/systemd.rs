@@ -3,11 +3,11 @@
 use std::env::VarError;
 use std::error::Error;
 use std::fmt;
-use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd};
+use rustix::io::{self, Errno, FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::net::sockopt::{socket_acceptconn, socket_domain, socket_type};
 use rustix::net::{AddressFamily, SocketType};
 use rustix::process::getpid;
@@ -189,6 +189,32 @@ fn claim_listener_fd_once(taken: &AtomicBool, raw_fd: RawFd) -> Result<OwnedFd, 
 
     // SAFETY: `raw_fd` passed validation and `taken` prevents any second `OwnedFd` wrap.
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
+/// Duplicates `fd` onto `SD_LISTEN_FDS_START` (FD `3`) with `FD_CLOEXEC` cleared so a child
+/// process about to `exec` inherits it as a systemd-activated socket.
+///
+/// Intended strictly for freshly forked single-threaded child processes immediately prior to
+/// `exec`.
+#[allow(unsafe_code)]
+pub fn dup_to_listen_fd_start(fd: impl AsFd) -> io::Result<()> {
+    let raw_src = fd.as_fd().as_raw_fd();
+    let target = SD_LISTEN_FDS_START as libc::c_int;
+    if raw_src == target {
+        let flags = fcntl_getfd(fd.as_fd())?;
+        if flags.contains(FdFlags::CLOEXEC) {
+            fcntl_setfd(fd.as_fd(), flags - FdFlags::CLOEXEC)?;
+        }
+        return Ok(());
+    }
+    // SAFETY: `raw_src` is a live borrowed descriptor; `dup2` atomically redirects FD 3 to it
+    // with `FD_CLOEXEC` cleared per POSIX.
+    let rc = unsafe { libc::dup2(raw_src, target) };
+    if rc < 0 {
+        Err(super::last_os_errno())
+    } else {
+        Ok(())
+    }
 }
 
 /// Inspects `LISTEN_PID`/`LISTEN_FDS` from the current process environment and, if systemd
