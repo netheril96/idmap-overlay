@@ -171,16 +171,18 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
 
 ## 5. AUFS-to-Native Whiteout Normalization (`src/client/whiteout.rs`)
 
-### Root Cause in `containers/storage`
+### Why Normalization Is Needed — and Only Once Per Image Layer
 
-In Podman 5.4.2 (`containers/storage/drivers/overlay/overlay.go`), whenever `mount_program != ""` is configured:
-- `containers/storage` sets `"Native Overlay Diff": "false"`.
-- `(*Driver).getWhiteoutFormat()` unconditionally returns `AUFSWhiteoutFormat`.
-- Consequently, `podman pull`, `podman import`, and `podman commit` write layer deletions into `<graphroot>/overlay/<layer>/diff/` as 0-byte regular files:
-  - `.wh.<name>` (mode `0000` or `0644`) for deleted files/directories,
-  - `.wh..wh..opq` for opaque directories.
+Two completely different writers create whiteouts in `<graphroot>/overlay/<layer>/diff/` at different times:
 
-Native kernel `overlayfs` only honors `char 0,0` whiteout device nodes and `user.overlay.opaque="y"` xattrs — it treats `.wh.*` files as ordinary hidden files, causing deleted lower-layer files to reappear across committed or multi-layer images.
+| Writer | When it runs | Whiteout format written | Understood by kernel `overlayfs`? |
+| :--- | :--- | :--- | :--- |
+| **Linux kernel `overlayfs`** | While a container is running (`rm` / `rmdir` / `rm -rf && mkdir`) | **Native** (`char 0,0` + `user.overlay.opaque="y"`) in the container's `upperdir` | **Yes** (immediately; never needs normalization) |
+| **Podman (`containers/storage`)** | When unpacking an OCI image tar (`podman pull`, `podman import`, `podman build`, `podman commit`) | **AUFS** (0-byte `.wh.<name>` / `.wh..wh..opq` regular files) — *only* because `mount_program` is set | **No** (kernel treats them as ordinary hidden files) |
+
+- **Why normalization is required**: In Podman 5.4.2 (`containers/storage/drivers/overlay/overlay.go`), whenever `mount_program != ""` is configured, `(*Driver).getWhiteoutFormat()` unconditionally switches to `AUFSWhiteoutFormat` (assuming the `mount_program` is `fuse-overlayfs` on an environment that cannot call `mknod`) and sets `"Native Overlay Diff": "false"`. As a result, `podman pull`, `podman import`, `podman build`, and `podman commit` extract deletions as 0-byte `.wh.<name>` (mode `0000` or `0644`) and `.wh..wh..opq` regular files into `<graphroot>/overlay/<layer>/diff/`. Because `idmap-overlay-client` mounts **native kernel `overlayfs`** rather than `fuse-overlayfs`, the kernel ignores `.wh.*` files and deleted lower-layer files would reappear unless converted.
+- **Why it only runs once per layer (not on later runs)**: Extracted image layers (`lowerdir`s) are immutable once unpacked. On the **first** mount of a new layer, `idmap-overlay-client` finishes the `.wh.*` -> `char 0,0` / `user.overlay.opaque="y"` translation that `containers/storage` skipped and stamps `user.idmap-overlay.wh-v1="1"` on `diff/`. Every subsequent container start checks that single xattr (~1 μs) and skips scanning entirely. Deletions made *inside* a running container are written directly by the Linux kernel in native format into `upperdir`, so they never produce `.wh.*` files and are cleaned up normally by `podman rm`.
+- **When normalization becomes obsolete**: If a future Podman adds a `storage.conf` knob to keep `OverlayWhiteoutFormat` with `mount_program`, or a future Linux kernel lets rootless Podman use `MOUNT_ATTR_IDMAP` without `mount_program` (see [KERNEL_EVOLUTION.md](KERNEL_EVOLUTION.md)), `containers/storage` itself will unpack native `char 0,0` whiteouts again.
 
 ### Lazy One-Time Conversion Design
 
