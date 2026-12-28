@@ -9,7 +9,14 @@
 #   IDMAP_OVERLAY_CLIENT_BIN  Path to idmap-overlay-client (default: /usr/local/bin/idmap-overlay-client or ./target/release/idmap-overlay-client)
 #   IDMAP_OVERLAY_SOCKET      Existing live daemon socket to test against (if unset, spawns a temporary smoke daemon)
 #
+# storage-base-dir (default: the user's home directory) must be writable by the user.
+#
 # Never touches the target user's real ~/.config/containers or ~/.local/share/containers.
+#
+# The target user is not trusted, and could replace anything in a directory they own (such as with a
+# symlink) while this script runs as root. Root therefore only writes to directories that the user
+# cannot write to, and everything in $USER_WORK is created and removed as the user. The one exception
+# is create_root_owned_dir.
 
 set -euo pipefail
 
@@ -68,48 +75,22 @@ find_bin() {
 DAEMON_BIN="$(find_bin "${IDMAP_OVERLAYD_BIN:-}" idmap-overlayd)"
 CLIENT_BIN="$(find_bin "${IDMAP_OVERLAY_CLIENT_BIN:-}" idmap-overlay-client)"
 
-for tool in podman cc tar runuser setpriv findmnt; do
+for tool in podman cc tar install runuser setpriv findmnt; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "ERROR: required tool '$tool' not found in PATH." >&2
         exit 1
     fi
 done
 
-# Create isolated temp workspace under STORAGE_BASE (so user storage falls inside --allow-root),
-# while placing DAEMON_WORK under /tmp so --priv-mp always has 0111-traversable ancestors even
-# when STORAGE_BASE is a 0700/0750 home directory, and SOCK_PATH stays short (< 108 bytes).
-WORK_ROOT="$(mktemp -d "${STORAGE_BASE}/.idmap-overlay-smoke.XXXXXX")"
-chmod 0755 "$WORK_ROOT"
-USER_WORK="${WORK_ROOT}/user"
-DAEMON_WORK="$(mktemp -d /tmp/idmap-overlay-daemon.XXXXXX)"
-OUTSIDE_DIR="$(mktemp -d /tmp/idmap-overlay-outside.XXXXXX)"
-ROOT_OWNED_DIR="${WORK_ROOT}/root_owned"
+# Empty until the directories are created below, so that cleanup skips any that were not reached.
+USER_WORK=""         # user's; under STORAGE_BASE, so that it is inside --allow-root
+OUTSIDE_DIR=""       # user's; outside --allow-root unless STORAGE_BASE contains /tmp
+ROOT_OWNED_DIR=""    # root's, empty; under STORAGE_BASE
+ROOT_OWNED_MARKER="" # xattr that the client may have set on STORAGE_BASE for ROOT_OWNED_DIR
+ROOT_STAGE=""        # root's, 0700
+DAEMON_WORK=""       # root's, 0755
 SPAWNED_DAEMON_PID=""
-
-mkdir -p "$USER_WORK"/{home,xdg_config,xdg_data,xdg_cache,xdg_runtime,tmp,graphroot,runroot} \
-         "$DAEMON_WORK/priv_mp" "$ROOT_OWNED_DIR"
-chown -R "${TARGET_UID}:${TARGET_GID}" "$USER_WORK" "$OUTSIDE_DIR"
-chmod 0700 "$USER_WORK/xdg_runtime"
-chmod 0755 "$DAEMON_WORK" "$DAEMON_WORK/priv_mp" "$ROOT_OWNED_DIR" "$OUTSIDE_DIR"
-
-STORAGE_CONF="${USER_WORK}/storage.conf"
-CONTAINERS_CONF="${USER_WORK}/containers.conf"
 SOCK_PATH="${IDMAP_OVERLAY_SOCKET:-}"
-
-cleanup() {
-    local rc=$?
-    set +e
-    if [[ -n "$SPAWNED_DAEMON_PID" ]]; then
-        kill -TERM "$SPAWNED_DAEMON_PID" 2>/dev/null || true
-        wait "$SPAWNED_DAEMON_PID" 2>/dev/null || true
-    fi
-    run_as_user podman rm -af >/dev/null 2>&1 || true
-    run_as_user podman rmi -af >/dev/null 2>&1 || true
-    run_as_user podman unshare rm -rf "$USER_WORK/graphroot" "$USER_WORK/runroot" >/dev/null 2>&1 || true
-    rm -rf "$WORK_ROOT" "$DAEMON_WORK" "$OUTSIDE_DIR"
-    exit "$rc"
-}
-trap cleanup EXIT
 
 run_as_user() {
     local sock_args=()
@@ -133,6 +114,110 @@ run_as_user() {
         "$@"
 }
 
+# Removes ROOT_OWNED_MARKER from STORAGE_BASE as the user, or prints a note if that fails.
+remove_root_owned_marker() {
+    local err
+    err="$(run_as_user LC_ALL=C setfattr -x "$ROOT_OWNED_MARKER" -- "$STORAGE_BASE" 2>&1)" && return
+    case "$err" in
+        # The client did not set it, or could not because the user does not own a sticky STORAGE_BASE.
+        *"No such attribute"* | *"Operation not permitted"*) ;;
+        *) echo "note: could not remove the harmless xattr '$ROOT_OWNED_MARKER' from '$STORAGE_BASE' (is setfattr installed?)" >&2 ;;
+    esac
+}
+
+cleanup() {
+    local rc=$?
+    set +e
+    if [[ -n "$SPAWNED_DAEMON_PID" ]]; then
+        kill -TERM "$SPAWNED_DAEMON_PID" 2>/dev/null || true
+        wait "$SPAWNED_DAEMON_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$ROOT_OWNED_MARKER" ]]; then
+        remove_root_owned_marker
+    fi
+    if [[ -n "$ROOT_OWNED_DIR" ]]; then
+        # Like mkdir, rmdir does not follow a symlink at this path. It only removes an empty directory.
+        rmdir -- "$ROOT_OWNED_DIR" 2>/dev/null || true
+    fi
+    if [[ -n "$USER_WORK" ]]; then
+        run_as_user podman rm -af >/dev/null 2>&1 || true
+        run_as_user podman rmi -af >/dev/null 2>&1 || true
+        run_as_user podman unshare rm -rf "$USER_WORK/graphroot" "$USER_WORK/runroot" >/dev/null 2>&1 || true
+        run_as_user rm -rf -- "$USER_WORK" || true
+    fi
+    if [[ -n "$OUTSIDE_DIR" ]]; then
+        run_as_user rm -rf -- "$OUTSIDE_DIR" || true
+    fi
+    if [[ -n "$DAEMON_WORK" ]]; then
+        rm -rf -- "$DAEMON_WORK"
+    fi
+    if [[ -n "$ROOT_STAGE" ]]; then
+        rm -rf -- "$ROOT_STAGE"
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+
+# Writes stdin to a file as the target user, so that root never opens a path the user controls.
+write_as_user() {
+    run_as_user tee -- "$1" >/dev/null
+}
+
+random_suffix() {
+    od -An -N8 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# Creates an empty root-owned (0:0) directory in STORAGE_BASE and sets ROOT_OWNED_DIR to its path.
+#
+# This is the only place where root writes to a directory that the user may own. A negative check
+# needs a root-owned layer inside --allow-root, which the user cannot create. The user can rename the
+# new directory at any time and put something else in its place, so root must never use its path to
+# change anything:
+# - No `mkdir -m`: it reopens the path after creating the directory, and may then fchmod whatever the
+#   user has put there. Plain mkdir is a single system call, which never follows a symlink at that
+#   path, even a dangling one.
+# - No chmod or chown, no writing into the directory, and only rmdir to remove it.
+#
+# If STORAGE_BASE has a default ACL, the kernel ignores the umask, and the user may be able to write
+# to the directory. If the user owns a parent of STORAGE_BASE, they can redirect the path. Neither
+# gives them more than an empty directory with a random name.
+create_root_owned_dir() {
+    local candidate err
+    for _ in $(seq 1 16); do
+        candidate="${STORAGE_BASE}/.idmap-overlay-smoke-root-owned.$(random_suffix)"
+        if err="$( (umask 0022; mkdir -- "$candidate") 2>&1)"; then
+            ROOT_OWNED_DIR="$candidate"
+            return 0
+        fi
+    done
+    echo "ERROR: could not create a root-owned directory in '$STORAGE_BASE': $err" >&2
+    return 1
+}
+
+# Create the directories. DAEMON_WORK is under /tmp so --priv-mp always has 0111-traversable
+# ancestors even when STORAGE_BASE is a 0700/0750 home directory, and SOCK_PATH stays short (< 108
+# bytes). ROOT_STAGE holds files that the user must not be able to read or change.
+ROOT_STAGE="$(umask 0077; mktemp -d /tmp/idmap-overlay-smoke-stage.XXXXXX)"
+DAEMON_WORK="$(mktemp -d /tmp/idmap-overlay-daemon.XXXXXX)"
+chmod 0755 "$DAEMON_WORK"
+mkdir -m 0755 "$DAEMON_WORK/priv_mp"
+
+USER_WORK="${STORAGE_BASE}/.idmap-overlay-smoke.$(random_suffix)"
+STORAGE_CONF="${USER_WORK}/storage.conf"
+CONTAINERS_CONF="${USER_WORK}/containers.conf"
+if ! run_as_user mkdir -m 0755 -- "$USER_WORK"; then
+    USER_WORK=""
+    echo "ERROR: '$TARGET_USER' cannot create a directory in storage-base-dir '$STORAGE_BASE'." >&2
+    exit 1
+fi
+run_as_user mkdir -- "$USER_WORK"/{home,xdg_config,xdg_data,xdg_cache,tmp,graphroot,runroot}
+run_as_user mkdir -m 0700 -- "$USER_WORK/xdg_runtime"
+
+OUTSIDE_DIR="/tmp/idmap-overlay-outside.$(random_suffix)"
+run_as_user mkdir -m 0755 -- "$OUTSIDE_DIR"
+
+create_root_owned_dir
+
 # 1. Resolve or spawn idmap-overlayd.
 if [[ -n "$SOCK_PATH" ]]; then
     if [[ ! -S "$SOCK_PATH" ]]; then
@@ -153,7 +238,7 @@ else
         --max-workers 4 \
         --worker-timeout-ms 1500 \
         --io-timeout-ms 1000 \
-        >"${DAEMON_WORK}/daemon.log" 2>&1 &
+        >"${ROOT_STAGE}/daemon.log" 2>&1 &
     SPAWNED_DAEMON_PID=$!
 
     for _ in $(seq 1 50); do
@@ -162,7 +247,7 @@ else
     done
     if [[ ! -S "$SOCK_PATH" ]]; then
         echo "ERROR: spawned idmap-overlayd failed to create socket $SOCK_PATH" >&2
-        cat "${DAEMON_WORK}/daemon.log" >&2 || true
+        cat "${ROOT_STAGE}/daemon.log" >&2 || true
         exit 1
     fi
 fi
@@ -176,7 +261,7 @@ if [[ "$FS_INFO" == *"grpid"* ]]; then
     echo "    NOTE: backing XFS mount has 'grpid' enabled; new files inherit parent dir GID."
 fi
 
-cat >"$STORAGE_CONF" <<EOF
+write_as_user "$STORAGE_CONF" <<EOF
 [storage]
 driver = "overlay"
 runroot = "${USER_WORK}/runroot"
@@ -187,11 +272,10 @@ rootless_storage_path = "${USER_WORK}/graphroot"
 [storage.options.overlay]
 mount_program = "${CLIENT_BIN}"
 EOF
-printf '[engine]\n' >"$CONTAINERS_CONF"
-chown "${TARGET_UID}:${TARGET_GID}" "$STORAGE_CONF" "$CONTAINERS_CONF"
+printf '[engine]\n' | write_as_user "$CONTAINERS_CONF"
 
 # Build static C probe binary + synthetic rootfs tar (network-free).
-cat >"${WORK_ROOT}/probe.c" <<'EOF'
+cat >"${ROOT_STAGE}/probe.c" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -297,22 +381,32 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-cc -static -O2 -Wall -o "${WORK_ROOT}/probe" "${WORK_ROOT}/probe.c"
+cc -static -O2 -Wall -o "${ROOT_STAGE}/probe" "${ROOT_STAGE}/probe.c"
 
-ROOTFS_STAGE="${WORK_ROOT}/rootfs"
+ROOTFS_STAGE="${ROOT_STAGE}/rootfs"
+ROOTFS_TAR="${ROOT_STAGE}/rootfs.tar"
 mkdir -p "${ROOTFS_STAGE}/wdir/opaqdir"
-cp "${WORK_ROOT}/probe" "${ROOTFS_STAGE}/probe"
-chmod 0755 "${ROOTFS_STAGE}/probe"
+cp "${ROOT_STAGE}/probe" "${ROOTFS_STAGE}/probe"
 printf 'root\n' >"${ROOTFS_STAGE}/rootfile"
 printf 'u1000\n' >"${ROOTFS_STAGE}/u1000file"
 printf 'base\n' >"${ROOTFS_STAGE}/wdir/copyup_me"
 printf 'del\n' >"${ROOTFS_STAGE}/wdir/todel"
 printf 'old\n' >"${ROOTFS_STAGE}/wdir/opaqdir/hidden_lower"
-chmod 0777 "${ROOTFS_STAGE}/wdir" "${ROOTFS_STAGE}/wdir/opaqdir"
-chmod 0666 "${ROOTFS_STAGE}/wdir/copyup_me" "${ROOTFS_STAGE}/wdir/todel" "${ROOTFS_STAGE}/wdir/opaqdir/hidden_lower"
-chown 1000:1000 "${ROOTFS_STAGE}/u1000file"
-tar -C "$ROOTFS_STAGE" -cf "${USER_WORK}/rootfs.tar" .
-chown "${TARGET_UID}:${TARGET_GID}" "${USER_WORK}/rootfs.tar"
+
+# Adds paths to ROOTFS_TAR with the given owner (UID and GID) and mode. These are set only in the
+# archive, so that no file on the host has to be world-writable or owned by another user.
+add_to_rootfs() {
+    local id="$1" mode="$2"
+    shift 2
+    tar -C "$ROOTFS_STAGE" -rf "$ROOTFS_TAR" --no-recursion --numeric-owner \
+        --owner="$id" --group="$id" --mode="$mode" -- "$@"
+}
+add_to_rootfs 0 0755 . ./probe
+add_to_rootfs 0 0644 ./rootfile
+add_to_rootfs 1000 0644 ./u1000file
+add_to_rootfs 0 0777 ./wdir ./wdir/opaqdir
+add_to_rootfs 0 0666 ./wdir/copyup_me ./wdir/todel ./wdir/opaqdir/hidden_lower
+write_as_user "${USER_WORK}/rootfs.tar" <"$ROOTFS_TAR"
 
 # 2. Verify podman info + import image.
 echo "==> [2/6] Verifying podman info (Supports shifting == true) & importing test image"
@@ -368,7 +462,7 @@ if [[ "$OUT_V2" != *"SMOKE_PROBE_OK"* ]]; then
     exit 1
 fi
 run_as_user podman save -o "${USER_WORK}/saved-v2.tar" idmap-smoke:v2
-if [[ ! -s "${USER_WORK}/saved-v2.tar" ]]; then
+if ! run_as_user test -s "${USER_WORK}/saved-v2.tar"; then
     echo "ERROR: podman save produced empty tar" >&2
     exit 1
 fi
@@ -385,8 +479,7 @@ fi
 echo "==> [5/6] Running negative security checks against daemon ($SOCK_PATH)"
 SEC_TMP="${USER_WORK}/sec_layer"
 SEC_MNT="${USER_WORK}/sec_mnt"
-mkdir -p "$SEC_TMP" "$SEC_MNT"
-chown "${TARGET_UID}:${TARGET_GID}" "$SEC_TMP" "$SEC_MNT"
+run_as_user mkdir -- "$SEC_TMP" "$SEC_MNT"
 
 expect_eperm() {
     local label="$1"
@@ -405,6 +498,8 @@ expect_eperm() {
 
 expect_eperm "forged out-of-range uidmapping" \
     "lowerdir=${SEC_TMP},ro,uidmapping=:0:4000000000:1,gidmapping=:0:0:1"
+# Before it contacts the daemon, the client marks this layer as normalized on its parent directory.
+ROOT_OWNED_MARKER="user.idmap-overlay.wh-v1.$(printf '%x' "$(stat -c %i -- "$ROOT_OWNED_DIR")")"
 expect_eperm "unauthorized root-owned (0:0) dir" \
     "lowerdir=${ROOT_OWNED_DIR},ro,uidmapping=:0:0:1,gidmapping=:0:0:1"
 if [[ "$OUTSIDE_DIR" != "${STORAGE_BASE}"/* ]]; then
@@ -415,7 +510,7 @@ fi
 # 6. Stalled client timeout check (when using our spawned smoke daemon with short 1s/1.5s timeouts).
 if [[ -n "$SPAWNED_DAEMON_PID" ]]; then
     echo "==> [6/6] Verifying stalled-client watchdog recovery"
-    cat >"${WORK_ROOT}/stalled.c" <<'EOF'
+    cat >"${ROOT_STAGE}/stalled.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -446,9 +541,10 @@ int main(int argc, char **argv) {
     return (n >= 0) ? 0 : 5;
 }
 EOF
-    cc -O2 -Wall -o "${WORK_ROOT}/stalled" "${WORK_ROOT}/stalled.c"
-    chmod 0755 "${WORK_ROOT}/stalled"
-    run_as_user "${WORK_ROOT}/stalled" "$SOCK_PATH"
+    cc -O2 -Wall -o "${ROOT_STAGE}/stalled" "${ROOT_STAGE}/stalled.c"
+    # The user cannot enter ROOT_STAGE, so give them a copy that they can run but not change.
+    install -m 0755 "${ROOT_STAGE}/stalled" "${DAEMON_WORK}/stalled"
+    run_as_user "${DAEMON_WORK}/stalled" "$SOCK_PATH"
     OUT_AFTER="$(run_as_user podman run --network=none --rm --userns=keep-id idmap-smoke:v2 /probe verify)"
     if [[ "$OUT_AFTER" != *"SMOKE_PROBE_OK"* ]]; then
         echo "ERROR: mount after stalled-client timeout failed: $OUT_AFTER" >&2
