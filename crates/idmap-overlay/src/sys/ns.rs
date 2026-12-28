@@ -17,10 +17,12 @@ use rustix::process::{
     DumpableBehavior, getpid, getppid, set_dumpable_behavior, set_parent_process_death_signal,
 };
 pub use rustix::process::{Pid, Signal, WaitOptions, WaitStatus, chdir, pivot_root, waitpid};
+pub use rustix::thread::set_no_new_privs;
 use rustix::thread::{
-    Gid, LinkNameSpaceType, Uid, UnshareFlags, capabilities, move_into_link_name_space,
-    set_capabilities, set_keep_capabilities as rustix_set_keep_capabilities, set_thread_groups,
-    set_thread_res_gid, set_thread_res_uid, unshare_unsafe,
+    CapabilitySet, CapabilitySets, Gid, LinkNameSpaceType, Uid, UnshareFlags, capabilities,
+    move_into_link_name_space, set_capabilities,
+    set_keep_capabilities as rustix_set_keep_capabilities, set_thread_groups, set_thread_res_gid,
+    set_thread_res_uid, unshare_unsafe,
 };
 
 const INITIAL_GETPW_BUF_LEN: usize = 1024;
@@ -485,6 +487,37 @@ pub fn raise_effective_caps_to_permitted() -> io::Result<()> {
     set_capabilities(None, caps)
 }
 
+/// Reduces the calling thread's `permitted` capabilities to those also in `mask`, makes all of them
+/// `effective`, and clears `inheritable` (which also empties the ambient set).
+///
+/// Bits in `mask` that are not already permitted are ignored, so `u64::MAX` keeps every permitted
+/// capability. A later call cannot restore dropped ones. Only the calling thread is affected.
+pub fn set_caps_mask(mask: u64) -> io::Result<()> {
+    let current = capabilities(None)?;
+    set_capabilities(None, intersect_capability_sets(current, mask))
+}
+
+/// Drops all of the calling thread's capabilities. Only the calling thread is affected.
+pub fn clear_all_caps() -> io::Result<()> {
+    set_caps_mask(0)
+}
+
+/// Computes the capability sets that [`set_caps_mask`] applies.
+fn intersect_capability_sets(current: CapabilitySets, mask: u64) -> CapabilitySets {
+    // Retaining unknown bits is safe: the intersection only keeps bits the kernel reported.
+    let keep = current.permitted & CapabilitySet::from_bits_retain(mask);
+    CapabilitySets {
+        effective: keep,
+        permitted: keep,
+        inheritable: CapabilitySet::empty(),
+    }
+}
+
+/// Returns whether the calling thread has `CAP_KILL` in its `effective` capability set.
+pub fn has_effective_cap_kill() -> io::Result<bool> {
+    Ok(capabilities(None)?.effective.contains(CapabilitySet::KILL))
+}
+
 /// Thread-safe lookup of a login username for `uid` via `getpwuid_r(3)` with an automatically
 /// growing buffer on `ERANGE`.
 ///
@@ -705,6 +738,83 @@ Cpus_allowed_list:\t0-7
             let _ = waitpid(Some(pid), WaitOptions::empty());
         }
         assert_eq!(result, Err(Errno::BUSY));
+    }
+
+    #[test]
+    fn intersect_capability_sets_keeps_only_permitted_bits_in_mask() {
+        // Bit 63 is not a known capability: unknown bits must survive a full mask.
+        let permitted = (1 << 63) | 0b1110;
+        let current = CapabilitySets {
+            effective: CapabilitySet::from_bits_retain(0b0010),
+            permitted: CapabilitySet::from_bits_retain(permitted),
+            inheritable: CapabilitySet::from_bits_retain(0b0110),
+        };
+        for (mask, expected) in [
+            (0, 0),
+            (u64::MAX, permitted),
+            // Bit 0 is in the mask but not permitted, so it must not be added.
+            (0b0101, 0b0100),
+        ] {
+            let expected = CapabilitySet::from_bits_retain(expected);
+            assert_eq!(
+                intersect_capability_sets(current, mask),
+                CapabilitySets {
+                    effective: expected,
+                    permitted: expected,
+                    inheritable: CapabilitySet::empty(),
+                },
+                "mask {mask:#x}"
+            );
+        }
+
+        // `effective` is raised from `permitted` even when it starts empty.
+        let lowered = CapabilitySets {
+            effective: CapabilitySet::empty(),
+            ..current
+        };
+        assert_eq!(
+            intersect_capability_sets(lowered, u64::MAX).effective,
+            current.permitted
+        );
+    }
+
+    #[test]
+    fn capability_helpers_apply_to_the_calling_thread() {
+        // Linux `<linux/capability.h>` defines `CAP_KILL` as 5.
+        assert_eq!(CapabilitySet::KILL.bits(), 1 << 5);
+
+        // Capabilities are per-thread, so a dedicated thread keeps any the test process has.
+        thread::spawn(|| {
+            let sets = |caps| CapabilitySets {
+                effective: caps,
+                permitted: caps,
+                inheritable: CapabilitySet::empty(),
+            };
+            let permitted = capabilities(None).unwrap().permitted;
+
+            set_caps_mask(u64::MAX).unwrap();
+            assert_eq!(capabilities(None), Ok(sets(permitted)));
+            assert_eq!(
+                has_effective_cap_kill(),
+                Ok(permitted.contains(CapabilitySet::KILL))
+            );
+
+            set_caps_mask(!CapabilitySet::KILL.bits()).unwrap();
+            assert_eq!(
+                capabilities(None),
+                Ok(sets(permitted - CapabilitySet::KILL))
+            );
+            assert_eq!(has_effective_cap_kill(), Ok(false));
+
+            clear_all_caps().unwrap();
+            assert_eq!(capabilities(None), Ok(sets(CapabilitySet::empty())));
+
+            // Dropped capabilities cannot be regained.
+            set_caps_mask(u64::MAX).unwrap();
+            assert_eq!(capabilities(None), Ok(sets(CapabilitySet::empty())));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
