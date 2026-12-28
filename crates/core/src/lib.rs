@@ -2,6 +2,7 @@
 
 pub mod compose;
 pub mod ids;
+pub mod mount_policy;
 pub mod options;
 pub mod path_policy;
 pub mod proc_map;
