@@ -245,6 +245,60 @@ pub fn parse_subid_ranges<D: HostId>(
     Ok(AllowedRanges::from_ranges(ranges))
 }
 
+/// Returns `true` if `/etc/nsswitch.conf` content permits using `/etc/subuid` and `/etc/subgid`.
+///
+/// They are permitted when no `subid:` line exists, or when the first service on the only `subid:`
+/// line is exactly `files`. Later services are ignored because `libsubid` uses a single source, not
+/// a fallback chain: `subid: sss files` means `sss`, so the local files may be stale.
+///
+/// Everything after `#` is a comment and a leading UTF-8 BOM is ignored. The database name is
+/// case-insensitive (as in `libsubid`); the service name is case-sensitive.
+///
+/// Fails closed (`false`) if any non-blank line of any database lacks a `:`, if `subid:` appears
+/// more than once, or if its `[...]` action lists are unclosed, nested, or unmatched.
+#[must_use]
+pub fn nsswitch_allows_subid_files(content: &str) -> bool {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let mut files_is_source = None;
+
+    for line in content.lines() {
+        let line = line.split_once('#').map_or(line, |(before, _)| before);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((database, services)) = line.split_once(':') else {
+            return false;
+        };
+        if !database.trim().eq_ignore_ascii_case("subid") {
+            continue;
+        }
+        if files_is_source.is_some() {
+            return false;
+        }
+        files_is_source = Some(
+            has_balanced_action_lists(services)
+                && services.split_whitespace().next() == Some("files"),
+        );
+    }
+
+    files_is_source.unwrap_or(true)
+}
+
+/// Returns `true` if every `[` in `services` is closed by a `]` before the next `[`.
+fn has_balanced_action_lists(services: &str) -> bool {
+    let mut in_action = false;
+    for ch in services.chars() {
+        match (ch, in_action) {
+            ('[', false) => in_action = true,
+            (']', true) => in_action = false,
+            ('[', true) | (']', false) => return false,
+            _ => {}
+        }
+    }
+    !in_action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +600,79 @@ ext:231072:65536
         assert!(allowed.contains_range(HostUid(1), 14));
         assert!(allowed.contains_range(HostUid(100), 120));
         assert!(!allowed.contains(HostUid(220)));
+    }
+
+    #[test]
+    fn nsswitch_allows_files_only_when_subid_is_absent_or_files_is_first() {
+        let cases = [
+            // Absent `subid:`
+            ("", true),
+            (
+                "passwd: files sss\n\nhosts: dns [!UNAVAIL=return] files\n",
+                true,
+            ),
+            ("passwd: sss\nmysubid: sss\n", true),
+            // Single service, spacing, and line endings
+            ("subid: files", true),
+            ("subid:files\n", true),
+            (" subid : \t files \r\n", true),
+            ("subid: sss\n", false),
+            (" subid : sss\r\n", false),
+            ("subid:\n", false),
+            ("subid: FILES\n", false),
+            // Case-insensitive database name
+            ("SUBID: files\n", true),
+            ("SUBID: sss\n", false),
+            // Comments
+            ("# subid: sss\n", true),
+            ("# no colon here\n", true),
+            ("# subid: files\nsubid: sss\n", false),
+            ("subid: sss # files\n", false),
+            ("subid: files # sss: [\n", true),
+            // Only the first service counts, and action lists are not services
+            ("subid: files sss\n", true),
+            ("subid: files [SUCCESS=return]\n", true),
+            ("subid: sss files\n", false),
+            ("subid: sss [NOTFOUND=return] files\n", false),
+            ("subid: [NOTFOUND=return] files\n", false),
+            ("subid: files[SUCCESS=return]\n", false),
+            ("subid: fi[NOTFOUND=return]les\n", false),
+            // Lookalike names
+            ("subid: myfiles\n", false),
+            ("subid: files2\n", false),
+            ("mysubid: files\nsubid: sss\n", false),
+            // Leading UTF-8 BOM
+            ("\u{FEFF}subid: files\n", true),
+            ("\u{FEFF}subid: sss\n", false),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(
+                nsswitch_allows_subid_files(content),
+                expected,
+                "content {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nsswitch_malformed_or_ambiguous_content_fails_closed() {
+        for content in [
+            "subid: files\nsubid: sss\n",
+            "subid: sss\nsubid: files\n",
+            "subid: files\nsubid: files\n",
+            "subid: files\nSUBID: sss\n",
+            "subid: files\nSUBID: files\n",
+            "subid: files [NOTFOUND=return\n",
+            "subid: files [NOTFOUND=[return]\n",
+            "subid: files ]\n",
+            "garbage\nsubid: files\n",
+            "subid: files\ngarbage\n",
+            "passwd files\n",
+        ] {
+            assert!(
+                !nsswitch_allows_subid_files(content),
+                "content {content:?} must fail closed"
+            );
+        }
     }
 }
