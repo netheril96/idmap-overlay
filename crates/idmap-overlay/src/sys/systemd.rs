@@ -43,6 +43,8 @@ pub enum SystemdError {
     TooManyFds(u32),
     /// [`take_systemd_listener_fd`] was called more than once after activating FD `3`.
     AlreadyTaken,
+    /// Descriptor had `FD_CLOEXEC` set, so it was opened by this process rather than inherited.
+    UnexpectedCloexec,
     /// Syscall failed while inspecting or configuring the inherited socket descriptor.
     Io(Errno),
     /// Inherited descriptor was not an `AF_UNIX` socket.
@@ -69,6 +71,12 @@ impl fmt::Display for SystemdError {
                 )
             }
             Self::AlreadyTaken => write!(f, "systemd listener FD was already taken"),
+            Self::UnexpectedCloexec => {
+                write!(
+                    f,
+                    "systemd listener FD has FD_CLOEXEC set, so it was not inherited"
+                )
+            }
             Self::Io(e) => write!(f, "failed validating systemd listener FD: {e}"),
             Self::WrongDomain(d) => {
                 write!(f, "systemd listener FD domain is {d:?}, expected AF_UNIX")
@@ -170,6 +178,26 @@ pub fn validate_seqpacket_listener_fd(fd: BorrowedFd<'_>) -> Result<(), SystemdE
     Ok(())
 }
 
+/// Rejects a descriptor with `FD_CLOEXEC` set.
+///
+/// An inherited descriptor never has the flag, because `exec` would have closed it. `std` and
+/// `rustix` normally set it on descriptors they open, so its presence means `fd` likely already has
+/// an owner in this process.
+fn require_cloexec_unset(fd: BorrowedFd<'_>) -> Result<(), SystemdError> {
+    let fd_flags = fcntl_getfd(fd).map_err(SystemdError::Io)?;
+    if fd_flags.contains(FdFlags::CLOEXEC) {
+        return Err(SystemdError::UnexpectedCloexec);
+    }
+    Ok(())
+}
+
+/// Takes ownership of the inherited listener `raw_fd`, at most once per `taken` guard.
+///
+/// `taken` stays set only on success, after which every call returns `AlreadyTaken`. If a check
+/// fails, this function does not own or close `raw_fd`, and `taken` is cleared so a later call
+/// checks it again.
+///
+/// `FD_CLOEXEC` is checked first, because `validate_seqpacket_listener_fd` sets it.
 #[allow(unsafe_code)]
 fn claim_listener_fd_once(taken: &AtomicBool, raw_fd: RawFd) -> Result<OwnedFd, SystemdError> {
     if taken
@@ -182,12 +210,15 @@ fn claim_listener_fd_once(taken: &AtomicBool, raw_fd: RawFd) -> Result<OwnedFd, 
     // SAFETY: The atomic guard guarantees exclusive single-caller access to `raw_fd` before
     // taking ownership; validate it as a live listening AF_UNIX SOCK_SEQPACKET first.
     let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
-    if let Err(err) = validate_seqpacket_listener_fd(borrowed) {
+    let checked =
+        require_cloexec_unset(borrowed).and_then(|()| validate_seqpacket_listener_fd(borrowed));
+    if let Err(err) = checked {
         taken.store(false, Ordering::Release);
         return Err(err);
     }
 
-    // SAFETY: `raw_fd` passed validation and `taken` prevents any second `OwnedFd` wrap.
+    // SAFETY: `raw_fd` passed validation, was not opened close-on-exec by this process, and `taken`
+    // prevents any second `OwnedFd` wrap.
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
 }
 
@@ -229,6 +260,7 @@ pub fn take_systemd_listener_fd() -> Result<Option<OwnedFd>, SystemdError> {
 mod tests {
     use std::net::Ipv4Addr;
     use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
+    use std::path::Path;
 
     use rustix::net::{SocketAddrUnix, SocketAddrV4, SocketFlags, bind, listen, socket_with};
     use rustix::pipe::{PipeFlags, pipe_with};
@@ -400,27 +432,24 @@ mod tests {
         );
     }
 
+    fn listening_seqpacket(path: &Path, flags: SocketFlags) -> OwnedFd {
+        let sock = socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None).unwrap();
+        bind(&sock, &SocketAddrUnix::new(path).unwrap()).unwrap();
+        listen(&sock, 4).unwrap();
+        sock
+    }
+
     #[test]
     fn claim_listener_fd_once_enforces_single_ownership() {
         let tmp = TempDir::new().unwrap();
-        let sock = socket_with(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
-        bind(
-            &sock,
-            &SocketAddrUnix::new(tmp.path().join("once.sock")).unwrap(),
-        )
-        .unwrap();
-        listen(&sock, 4).unwrap();
+        // Without CLOEXEC, as inherited from systemd.
+        let sock = listening_seqpacket(&tmp.path().join("once.sock"), SocketFlags::empty());
 
         let taken = AtomicBool::new(false);
         let raw_fd = sock.into_raw_fd();
         let owned = claim_listener_fd_once(&taken, raw_fd).unwrap();
         assert_eq!(owned.as_raw_fd(), raw_fd);
+        assert!(fcntl_getfd(&owned).unwrap().contains(FdFlags::CLOEXEC));
 
         // Second claim against the same guard fails closed without double-owning `raw_fd`.
         assert_eq!(
@@ -428,5 +457,29 @@ mod tests {
             SystemdError::AlreadyTaken
         );
         drop(owned);
+    }
+
+    #[test]
+    fn claim_listener_fd_once_rejects_cloexec_fd_without_taking_ownership() {
+        let tmp = TempDir::new().unwrap();
+        let sock = listening_seqpacket(&tmp.path().join("cloexec.sock"), SocketFlags::CLOEXEC);
+        // Validation would reject a pipe with ENOTSOCK, so this also proves which check runs first.
+        let (pipe_read, _pipe_write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+
+        let taken = AtomicBool::new(false);
+        for fd in [&sock, &pipe_read] {
+            assert_eq!(
+                claim_listener_fd_once(&taken, fd.as_raw_fd()).unwrap_err(),
+                SystemdError::UnexpectedCloexec
+            );
+            // Still open, so the rejected claim did not take ownership and close it.
+            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+        }
+        assert!(!fcntl_getfl(&sock).unwrap().contains(OFlags::NONBLOCK));
+
+        // The failed claims released the guard, so an inherited listener can still be claimed.
+        let inherited =
+            listening_seqpacket(&tmp.path().join("inherited.sock"), SocketFlags::empty());
+        claim_listener_fd_once(&taken, inherited.into_raw_fd()).unwrap();
     }
 }
