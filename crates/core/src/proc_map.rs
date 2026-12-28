@@ -41,6 +41,8 @@ pub enum ProcMapError {
     /// Map contained no extents.
     EmptyMap,
     /// Map exceeded Linux's hard limit of `MAX_USERNS_EXTENTS` (340) extents.
+    ///
+    /// `parse_proc_idmap` stops at the first excess line, so `count` is a lower bound there.
     TooManyExtents { count: usize, max: usize },
     /// A line in the map was malformed.
     MalformedLine {
@@ -68,7 +70,10 @@ impl fmt::Display for ProcMapError {
         match self {
             Self::EmptyMap => write!(f, "user namespace ID map is empty"),
             Self::TooManyExtents { count, max } => {
-                write!(f, "user namespace ID map has {count} extents (max {max})")
+                write!(
+                    f,
+                    "user namespace ID map has at least {count} extents (max {max})"
+                )
             }
             Self::MalformedLine { line, reason } => {
                 write!(f, "malformed ID map entry on line {line}: {reason}")
@@ -228,6 +233,9 @@ where
 /// validates `len > 0` and `start + len <= u32::MAX` on both sides, rejects empty maps,
 /// enforces `<= MAX_USERNS_EXTENTS` (340), and verifies disjointness on both `inside` and
 /// `outside` intervals.
+///
+/// If line `MAX_USERNS_EXTENTS + 1` exists, parsing stops there with `TooManyExtents`, whatever
+/// that line contains.
 pub fn parse_proc_idmap<Inside, Outside>(
     content: &str,
 ) -> Result<UserNsMap<Inside, Outside>, ProcMapError>
@@ -242,6 +250,12 @@ where
     let mut extents = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         let line_no = idx + 1;
+        if line_no > MAX_USERNS_EXTENTS {
+            return Err(ProcMapError::TooManyExtents {
+                count: line_no,
+                max: MAX_USERNS_EXTENTS,
+            });
+        }
         let mut fields = line.split_ascii_whitespace();
         let Some(inside_str) = fields.next() else {
             return Err(ProcMapError::MalformedLine {
@@ -539,24 +553,54 @@ mod tests {
         ));
     }
 
+    fn map_text(line_count: usize) -> String {
+        (0..line_count)
+            .map(|i| format!("{} {} 1\n", i * 10, 100_000 + i * 10))
+            .collect()
+    }
+
     #[test]
     fn enforces_max_userns_extents_340_boundary() {
-        let mut s_ok = String::new();
-        for i in 0..MAX_USERNS_EXTENTS {
-            let start = (i as u32) * 10;
-            s_ok.push_str(&format!("{start} {} 1\n", 100_000 + start));
+        let at_limit = map_text(MAX_USERNS_EXTENTS);
+        for content in [at_limit.as_str(), at_limit.trim_end()] {
+            let ok = parse_proc_idmap::<PauseUid, HostUid>(content).unwrap();
+            assert_eq!(ok.extents().len(), MAX_USERNS_EXTENTS);
         }
-        let ok = parse_proc_idmap::<PauseUid, HostUid>(&s_ok).unwrap();
-        assert_eq!(ok.extents().len(), MAX_USERNS_EXTENTS);
 
-        let mut s_too_many = s_ok;
-        let extra = (MAX_USERNS_EXTENTS as u32) * 10;
-        s_too_many.push_str(&format!("{extra} {} 1\n", 100_000 + extra));
         assert_eq!(
-            parse_proc_idmap::<PauseUid, HostUid>(&s_too_many),
+            parse_proc_idmap::<PauseUid, HostUid>(&map_text(MAX_USERNS_EXTENTS + 1)),
             Err(ProcMapError::TooManyExtents {
                 count: MAX_USERNS_EXTENTS + 1,
                 max: MAX_USERNS_EXTENTS,
+            })
+        );
+    }
+
+    #[test]
+    fn stops_at_first_excess_line_without_parsing_it() {
+        let at_limit = map_text(MAX_USERNS_EXTENTS);
+        for (label, content) in [
+            ("malformed line 341", format!("{at_limit}garbage\n")),
+            ("blank line 341", format!("{at_limit}\n")),
+            ("many excess lines", map_text(MAX_USERNS_EXTENTS * 3)),
+        ] {
+            assert_eq!(
+                parse_proc_idmap::<PauseUid, HostUid>(&content),
+                Err(ProcMapError::TooManyExtents {
+                    count: MAX_USERNS_EXTENTS + 1,
+                    max: MAX_USERNS_EXTENTS,
+                }),
+                "{label}"
+            );
+        }
+
+        // A malformed line within the limit is still reported as such.
+        let malformed_last = format!("{}garbage\n", map_text(MAX_USERNS_EXTENTS - 1));
+        assert_eq!(
+            parse_proc_idmap::<PauseUid, HostUid>(&malformed_last),
+            Err(ProcMapError::MalformedLine {
+                line: MAX_USERNS_EXTENTS,
+                reason: ProcMapLineError::WrongFieldCount,
             })
         );
     }
