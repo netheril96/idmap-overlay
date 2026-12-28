@@ -30,6 +30,10 @@ impl MountAttrIdmap {
             | MountAttrFlags::MOUNT_ATTR_NODEV.bits()) as u64,
     );
 
+    /// `MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSYMFOLLOW`.
+    pub const IDMAP_NOSUID_NODEV_NOSYMFOLLOW: Self =
+        Self(Self::IDMAP_NOSUID_NODEV.0 | MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW.bits() as u64);
+
     /// Constructs a `MountAttrIdmap` combining `extra` with `MOUNT_ATTR_IDMAP`.
     #[must_use]
     pub const fn with_flags(extra: MountAttrFlags) -> Self {
@@ -174,6 +178,15 @@ mod tests {
 
         let custom = MountAttrIdmap::with_flags(MountAttrFlags::MOUNT_ATTR_RDONLY);
         assert_eq!(custom.bits(), idmap_bit | rdonly_bit);
+    }
+
+    #[test]
+    fn idmap_nosuid_nodev_nosymfollow_matches_kernel_uapi_bits() {
+        // Literal values from Linux `<linux/mount.h>`.
+        assert_eq!(
+            MountAttrIdmap::IDMAP_NOSUID_NODEV_NOSYMFOLLOW.bits(),
+            0x0010_0000 | 0x0000_0002 | 0x0000_0004 | 0x0020_0000
+        );
     }
 
     #[test]
