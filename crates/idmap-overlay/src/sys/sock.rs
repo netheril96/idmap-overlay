@@ -2,10 +2,13 @@
 //! peer credential/pidfd inspection, and RAII `signalfd` support.
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr;
 use std::time::Duration;
 
@@ -471,6 +474,25 @@ impl Drop for SignalFd {
     }
 }
 
+/// Splits a socket path into its directory and file name, without normalizing either.
+///
+/// Returns `Errno::INVAL` if the last component is empty, `.` or `..`.
+pub(crate) fn split_socket_path(path: &Path) -> io::Result<(&Path, &OsStr)> {
+    let bytes = path.as_os_str().as_bytes();
+    let (parent, name) = match bytes.iter().rposition(|&b| b == b'/') {
+        Some(0) => (&b"/"[..], &bytes[1..]),
+        Some(slash) => (&bytes[..slash], &bytes[slash + 1..]),
+        None => (&b"."[..], bytes),
+    };
+    if matches!(name, b"" | b"." | b"..") {
+        return Err(Errno::INVAL);
+    }
+    Ok((
+        Path::new(OsStr::from_bytes(parent)),
+        OsStr::from_bytes(name),
+    ))
+}
+
 #[allow(unsafe_code)]
 fn set_signal_disposition(sig: Signal, handler: libc::sighandler_t) -> io::Result<()> {
     // SAFETY: Zeroed `sigaction` with `sigemptyset(&sa_mask)` and `SIG_IGN`/`SIG_DFL` is valid.
@@ -684,6 +706,29 @@ mod tests {
             fds_before,
             "partially received SCM_RIGHTS FDs leaked after MSG_CTRUNC rejection"
         );
+    }
+
+    #[test]
+    fn split_socket_path_requires_a_plain_file_name() {
+        for (path, parent, name) in [
+            ("/run/d.sock", "/run", "d.sock"),
+            ("/d.sock", "/", "d.sock"),
+            ("d.sock", ".", "d.sock"),
+            ("../x/..d", "../x", "..d"),
+        ] {
+            assert_eq!(
+                split_socket_path(Path::new(path)),
+                Ok((Path::new(parent), OsStr::new(name))),
+                "{path:?}"
+            );
+        }
+        for path in ["", "/", ".", "..", "/run/", "/run/.", "/run/.."] {
+            assert_eq!(
+                split_socket_path(Path::new(path)),
+                Err(Errno::INVAL),
+                "{path:?}"
+            );
+        }
     }
 
     #[test]

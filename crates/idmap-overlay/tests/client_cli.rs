@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -24,6 +24,15 @@ use rustix::net::{
 use tempfile::TempDir;
 
 const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_idmap-overlay-client");
+
+/// Creates a temporary directory that only its owner can write to, whatever the umask is. The
+/// client refuses a daemon socket in any other directory.
+fn private_temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
 
 fn bind_mock_daemon(sock_path: &Path) -> OwnedFd {
     let lfd = socket_with(
@@ -178,7 +187,7 @@ fn invalid_cli_options_and_env_fail_fast_with_exit_code_2() {
 
 #[test]
 fn client_binary_ipc_seam_readwrite_readonly_daemon_err_and_protocol_violations() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
 
     // Podman-like graphroot/overlay layout with relative `l/<SHORTID>` symlinks.
     let real_l1 = tmp.path().join("layer1/diff");
@@ -388,7 +397,7 @@ fn client_binary_ipc_seam_readwrite_readonly_daemon_err_and_protocol_violations(
 
 #[test]
 fn client_binary_fails_locally_on_broken_symlink_and_non_directory_before_connecting() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
     let missing_sock = tmp.path().join("never_connected.sock");
     let target = tmp.path().join("merged");
     fs::create_dir(&target).unwrap();

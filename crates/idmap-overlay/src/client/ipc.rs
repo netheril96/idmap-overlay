@@ -12,13 +12,15 @@ use idmap_overlay_core::options::{IdmapSpec, OverlayMountSpec};
 use idmap_overlay_core::proto::{
     MAX_RESPONSE_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
 };
-use rustix::fs::CWD;
+use rustix::fs::{AtFlags, CWD, FileType, statat};
+use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use rustix::process::geteuid;
 
 use crate::client::{ClientConfig, ClientError, whiteout};
 use crate::sys::mount::{MoveMountFlags, move_mount};
-use crate::sys::openat2::open_dir_opath;
-use crate::sys::sock::{recv_with_fds, send_with_fds, set_socket_timeouts};
+use crate::sys::openat2::{OverflowUidPolicy, open_dir_opath, validate_safe_dir_chain};
+use crate::sys::sock::{recv_with_fds, send_with_fds, set_socket_timeouts, split_socket_path};
 
 fn canonicalize_and_open_dir(path: &Path, label: &str) -> Result<OwnedFd, ClientError> {
     let canon = fs::canonicalize(path).map_err(|e| {
@@ -33,6 +35,51 @@ fn canonicalize_and_open_dir(path: &Path, label: &str) -> Result<OwnedFd, Client
             canon.display()
         ))
     })
+}
+
+/// Returns the address of the daemon socket at `path`, with the canonical path of its directory.
+///
+/// Refuses a socket that another user may have put there: its directory must pass
+/// [`validate_safe_dir_chain`], and the socket itself must not be a symlink. A missing socket is not
+/// an error here, so that `connect` reports it.
+fn resolve_trusted_socket_addr(path: &Path) -> Result<SocketAddrUnix, ClientError> {
+    let (parent, file_name) = split_socket_path(path).map_err(|_| {
+        ClientError::InvalidUsage(format!(
+            "daemon socket path {path:?} does not end in a file name"
+        ))
+    })?;
+    let (canonical_parent, parent_fd) = validate_safe_dir_chain(
+        parent,
+        geteuid().as_raw(),
+        OverflowUidPolicy::AllowInUnprivilegedUserNs,
+    )
+    .map_err(|e| {
+        let hint = if e == Errno::PERM {
+            "; other users must not be able to modify it or a directory above it"
+        } else {
+            ""
+        };
+        ClientError::Runtime(format!(
+            "refusing daemon socket {path:?} because of its directory: {e}{hint}"
+        ))
+    })?;
+
+    match statat(&parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+            return Err(ClientError::Runtime(format!(
+                "refusing daemon socket {path:?} because it is a symlink"
+            )));
+        }
+        Ok(_) | Err(Errno::NOENT) => {}
+        Err(e) => {
+            return Err(ClientError::Runtime(format!(
+                "failed to stat daemon socket {path:?}: {e}"
+            )));
+        }
+    }
+
+    SocketAddrUnix::new(canonical_parent.join(file_name))
+        .map_err(|e| ClientError::Runtime(format!("invalid daemon socket path {path:?}: {e}")))
 }
 
 /// Opens all layer directories, sends the validated `MountRequestWire` + `SCM_RIGHTS` FDs to
@@ -91,13 +138,7 @@ pub(crate) fn request_mount_fd(
     set_socket_timeouts(&sock, cfg.io_timeout)
         .map_err(|e| ClientError::Runtime(format!("set socket timeouts failed: {e}")))?;
 
-    let addr = SocketAddrUnix::new(&cfg.socket_path).map_err(|e| {
-        ClientError::Runtime(format!(
-            "invalid daemon socket path '{}': {e}",
-            cfg.socket_path.display()
-        ))
-    })?;
-
+    let addr = resolve_trusted_socket_addr(&cfg.socket_path)?;
     connect(&sock, &addr).map_err(|e| {
         ClientError::Runtime(format!(
             "connect to idmap-overlayd '{}' failed: {e}",
@@ -167,7 +208,8 @@ pub fn mount_via_daemon(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
     use std::thread;
     use std::time::Duration;
 
@@ -176,8 +218,8 @@ mod tests {
     };
     use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
     use idmap_overlay_core::proto::MAX_REQUEST_WIRE_BYTES;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::{OFlags, fcntl_getfl, fstat};
-    use rustix::io::Errno;
     use rustix::net::{accept_with, bind, listen};
     use rustix::pipe::{PipeFlags, pipe_with};
     use tempfile::TempDir;
@@ -195,6 +237,15 @@ mod tests {
         .unwrap()
     }
 
+    /// Creates a temporary directory that only its owner can write to, whatever the umask is. The
+    /// client refuses a daemon socket in any other directory.
+    fn private_temp_dir() -> TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     fn bind_mock_server(sock_path: &Path) -> OwnedFd {
         let lfd = socket_with(
             AddressFamily::UNIX,
@@ -210,7 +261,7 @@ mod tests {
 
     #[test]
     fn request_mount_fd_canonicalizes_symlinks_and_receives_fd_on_ok() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_temp_dir();
         let sock_path = tmp.path().join("mock.sock");
         let lfd = bind_mock_server(&sock_path);
 
@@ -293,7 +344,7 @@ mod tests {
 
     #[test]
     fn request_mount_fd_rejects_broken_symlink_and_non_dir_before_connecting() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_temp_dir();
         let nonexistent_sock = tmp.path().join("does_not_exist.sock");
         let cfg = ClientConfig {
             socket_path: nonexistent_sock,
@@ -344,9 +395,120 @@ mod tests {
         );
     }
 
+    /// Sends a request for a valid layer to the socket at `socket_path`.
+    fn request_with_socket(socket_path: PathBuf) -> Result<OwnedFd, ClientError> {
+        let layers = TempDir::new().unwrap();
+        let spec = OverlayMountSpec::ReadOnly {
+            lowers: NonEmptyVec::singleton(layers.path().to_owned()),
+        };
+        let cfg = ClientConfig {
+            socket_path,
+            io_timeout: Duration::from_secs(2),
+        };
+        request_mount_fd(&spec, &sample_idmap_spec(), &cfg)
+    }
+
+    fn assert_never_connected(listener: &OwnedFd) {
+        let no_wait = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut pfd = [PollFd::new(listener, PollFlags::IN)];
+        assert_eq!(poll(&mut pfd, Some(&no_wait)), Ok(0));
+    }
+
+    #[test]
+    fn request_mount_fd_refuses_socket_in_directory_writable_by_others() {
+        for mode in [0o777, 0o770, 0o1777] {
+            let tmp = private_temp_dir();
+            let dir = tmp.path().join("run");
+            fs::create_dir(&dir).unwrap();
+            let listener = bind_mock_server(&dir.join("d.sock"));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+
+            let err = request_with_socket(dir.join("d.sock")).unwrap_err();
+
+            assert_eq!(err.exit_code(), 1);
+            let msg = err.to_string();
+            assert!(msg.contains("other users must not"), "{mode:o}: {msg}");
+            assert_never_connected(&listener);
+
+            // A broken layer is still reported first.
+            let spec = OverlayMountSpec::ReadOnly {
+                lowers: NonEmptyVec::singleton(tmp.path().join("missing")),
+            };
+            let cfg = ClientConfig {
+                socket_path: dir.join("d.sock"),
+                io_timeout: Duration::from_secs(2),
+            };
+            let err = request_mount_fd(&spec, &sample_idmap_spec(), &cfg).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("failed to canonicalize lowerdir"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn request_mount_fd_refuses_symlink_to_socket() {
+        let tmp = private_temp_dir();
+        let listener = bind_mock_server(&tmp.path().join("d.sock"));
+        let link = tmp.path().join("link.sock");
+        symlink("d.sock", &link).unwrap();
+
+        let err = request_with_socket(link).unwrap_err();
+
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("it is a symlink"), "{err}");
+        assert_never_connected(&listener);
+    }
+
+    #[test]
+    fn request_mount_fd_refuses_socket_path_without_file_name() {
+        let tmp = private_temp_dir();
+        let listener = bind_mock_server(&tmp.path().join("d.sock"));
+        for suffix in ["d.sock/", ".", ".."] {
+            let err = request_with_socket(tmp.path().join(suffix)).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{suffix}");
+            let msg = err.to_string();
+            assert!(msg.contains("does not end in a file name"), "{msg}");
+        }
+        assert_never_connected(&listener);
+    }
+
+    #[test]
+    fn request_mount_fd_reports_missing_socket_and_directory() {
+        let tmp = private_temp_dir();
+        for (name, want) in [
+            ("missing.sock", "connect to idmap-overlayd"),
+            ("missing/d.sock", "because of its directory"),
+        ] {
+            let err = request_with_socket(tmp.path().join(name)).unwrap_err();
+            assert_eq!(err.exit_code(), 1);
+            let msg = err.to_string();
+            assert!(msg.contains(want), "{msg}");
+            assert!(msg.contains(&Errno::NOENT.to_string()), "{msg}");
+            assert!(!msg.contains("other users"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn resolve_trusted_socket_addr_uses_canonical_directory() {
+        let tmp = private_temp_dir();
+        let run = tmp.path().join("run");
+        fs::create_dir(&run).unwrap();
+        // With umask 0002, it would be writable by the group.
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("run", tmp.path().join("link")).unwrap();
+        let canonical = fs::canonicalize(tmp.path()).unwrap().join("run/d.sock");
+
+        assert_eq!(
+            resolve_trusted_socket_addr(&tmp.path().join("link/d.sock")),
+            Ok(SocketAddrUnix::new(canonical).unwrap())
+        );
+    }
+
     #[test]
     fn request_mount_fd_handles_daemon_err_protocol_violations_and_disconnect() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_temp_dir();
         let layer = tmp.path().join("layer");
         fs::create_dir(&layer).unwrap();
         let spec = OverlayMountSpec::ReadOnly {

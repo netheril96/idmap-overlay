@@ -4,7 +4,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,7 +17,7 @@ use rustix::process::{Pid, Signal, WaitOptions, geteuid, kill_process, umask, wa
 
 use crate::sys::ns::fork_process;
 use crate::sys::openat2::{OverflowUidPolicy, validate_safe_dir_chain};
-use crate::sys::sock::{SignalFd, ignore_sigpipe, reset_signals_for_worker};
+use crate::sys::sock::{SignalFd, ignore_sigpipe, reset_signals_for_worker, split_socket_path};
 
 const LISTEN_BACKLOG: i32 = 64;
 
@@ -128,25 +127,6 @@ impl Drop for UmaskGuard {
     fn drop(&mut self) {
         let _ = umask(self.0);
     }
-}
-
-/// Splits a socket path into its directory and file name, without normalizing either.
-///
-/// Returns `Errno::INVAL` if the last component is empty, `.` or `..`.
-fn split_socket_path(path: &Path) -> io::Result<(&Path, &OsStr)> {
-    let bytes = path.as_os_str().as_bytes();
-    let (parent, name) = match bytes.iter().rposition(|&b| b == b'/') {
-        Some(0) => (&b"/"[..], &bytes[1..]),
-        Some(slash) => (&bytes[..slash], &bytes[slash + 1..]),
-        None => (&b"."[..], bytes),
-    };
-    if matches!(name, b"" | b"." | b"..") {
-        return Err(Errno::INVAL);
-    }
-    Ok((
-        Path::new(OsStr::from_bytes(parent)),
-        OsStr::from_bytes(name),
-    ))
 }
 
 /// Binds a non-blocking, close-on-exec `AF_UNIX` `SOCK_SEQPACKET` listening socket at `path`
@@ -756,29 +736,6 @@ pub fn run_supervisor(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn split_socket_path_requires_a_plain_file_name() {
-        for (path, parent, name) in [
-            ("/run/d.sock", "/run", "d.sock"),
-            ("/d.sock", "/", "d.sock"),
-            ("d.sock", ".", "d.sock"),
-            ("../x/..d", "../x", "..d"),
-        ] {
-            assert_eq!(
-                split_socket_path(Path::new(path)),
-                Ok((Path::new(parent), OsStr::new(name))),
-                "{path:?}"
-            );
-        }
-        for path in ["", "/", ".", "..", "/run/", "/run/.", "/run/.."] {
-            assert_eq!(
-                split_socket_path(Path::new(path)),
-                Err(Errno::INVAL),
-                "{path:?}"
-            );
-        }
-    }
 
     #[test]
     fn deadline_after_expires_at_once_on_overflow() {
