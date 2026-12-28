@@ -61,8 +61,9 @@ pub const MIN_TIMEOUT_MS: u64 = 100;
 /// `--io-timeout-ms`.
 pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
-/// Default octal file mode applied when binding `--socket` directly (`--socket-mode`).
-pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
+/// Default octal file mode applied when binding `--socket` directly (`--socket-mode`). Only the
+/// daemon's user and group can connect.
+pub const DEFAULT_SOCKET_MODE: u32 = 0o660;
 
 /// Default graceful shutdown wait before sending `SIGKILL` to remaining workers.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -655,7 +656,7 @@ mod tests {
                 max_workers: DEFAULT_MAX_WORKERS,
                 worker_timeout: Duration::from_millis(DEFAULT_WORKER_TIMEOUT_MS),
                 io_timeout: Duration::from_millis(DEFAULT_IO_TIMEOUT_MS),
-                socket_mode: DEFAULT_SOCKET_MODE,
+                socket_mode: 0o660,
             })
         );
     }
@@ -687,7 +688,7 @@ mod tests {
             "--io-timeout-ms",
             "1500",
             "--socket-mode",
-            "0660",
+            "0640",
         ])
         .unwrap();
 
@@ -704,7 +705,7 @@ mod tests {
                 max_workers: 32,
                 worker_timeout: Duration::from_millis(2500),
                 io_timeout: Duration::from_millis(1500),
-                socket_mode: 0o660,
+                socket_mode: 0o640,
             })
         );
 

@@ -1,0 +1,3 @@
+# Members of this group may connect to /run/idmap-overlayd.sock (see SocketGroup= in
+# idmap-overlayd.socket).
+g idmap-overlay -

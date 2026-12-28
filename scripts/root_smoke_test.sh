@@ -68,7 +68,7 @@ find_bin() {
 DAEMON_BIN="$(find_bin "${IDMAP_OVERLAYD_BIN:-}" idmap-overlayd)"
 CLIENT_BIN="$(find_bin "${IDMAP_OVERLAY_CLIENT_BIN:-}" idmap-overlay-client)"
 
-for tool in podman cc tar runuser findmnt; do
+for tool in podman cc tar runuser setpriv findmnt; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "ERROR: required tool '$tool' not found in PATH." >&2
         exit 1
@@ -143,7 +143,10 @@ if [[ -n "$SOCK_PATH" ]]; then
 else
     SOCK_PATH="${DAEMON_WORK}/idmap-overlayd.sock"
     echo "==> [1/6] Spawning temporary idmap-overlayd at $SOCK_PATH (allow-root=$STORAGE_BASE)"
-    "$DAEMON_BIN" \
+    # The socket gets the daemon's group and mode 0660, so run the daemon with the target user's
+    # primary group. This works even if the idmap-overlay group does not exist. UID 0 keeps all
+    # capabilities, including CAP_KILL.
+    setpriv --reuid=0 --regid="$TARGET_GID" --clear-groups "$DAEMON_BIN" \
         --socket "$SOCK_PATH" \
         --priv-mp "$DAEMON_WORK/priv_mp" \
         --allow-root "$STORAGE_BASE" \

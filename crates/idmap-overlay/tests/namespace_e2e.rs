@@ -810,10 +810,14 @@ fn run_all_u0_scenarios() {
     );
     mkdir_owned(format!("{ALLOW_ROOT}/solo_merged"), 0o700, 1001, 1001);
 
-    // Launch main daemon (self-bound --socket).
+    // Launch main daemon (self-bound --socket). The sockets here are 0666 because U1 peers are not
+    // the daemon's user. With 0660, they could connect only if the user running this test also has
+    // their primary group (the sockets' group) as a supplementary group.
     let main_daemon = spawn_daemon(&[
         "--socket",
         MAIN_SOCK,
+        "--socket-mode",
+        "0666",
         "--allow-root",
         ALLOW_ROOT,
         "--priv-mp",
@@ -832,6 +836,8 @@ fn run_all_u0_scenarios() {
     let wd_daemon = spawn_daemon(&[
         "--socket",
         WATCHDOG_SOCK,
+        "--socket-mode",
+        "0666",
         "--allow-root",
         ALLOW_ROOT,
         "--priv-mp",

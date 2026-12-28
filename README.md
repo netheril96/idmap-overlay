@@ -19,7 +19,7 @@ Rootless Podman falls back to copying and `chown`ing entire image layers wheneve
 
 ## Requirements
 
-- Linux kernel **6.12+** (tested on Debian 13 `6.12.122+deb13-amd64`) with a backing filesystem supporting `MOUNT_ATTR_IDMAP` and `user.*` xattrs: `ext4`, `xfs`, `btrfs`, `tmpfs`, or `zfs` (OpenZFS 2.2 or later, with `xattr=sa` recommended). `idmap-overlayd` rejects layers on any other filesystem, including FUSE filesystems, with `EPERM`.
+- Linux kernel **6.12+** (tested on Debian 13 `6.12.122+deb13-amd64`) with a backing filesystem supporting `MOUNT_ATTR_IDMAP` and `user.*` xattrs: `ext4`, `xfs`, `btrfs`, `tmpfs`, or `zfs` (OpenZFS 2.2 or later, with `xattr=sa` recommended). `idmap-overlayd` rejects layers on any other filesystem, including FUSE filesystems, with `EPERM`. It also exits with code `2` at startup if any `--allow-root` directory is itself on another filesystem (see [below](#authorizing-custom-storage-roots---allow-root)).
 - Rootless Podman **5.x** (tested on Podman 5.4.2) with `newuidmap`/`newgidmap` and `fusermount3` (used by Podman to unmount `mount_program` mounts).
 - Rust toolchain (**1.85+** / edition 2024).
 
@@ -34,10 +34,37 @@ sudo install -D -m 0644 docs/ARCHITECTURE.md /usr/local/share/doc/idmap-overlay/
 sudo install -D -m 0644 docs/KERNEL_EVOLUTION.md /usr/local/share/doc/idmap-overlay/KERNEL_EVOLUTION.md
 sudo install -m 0644 systemd/idmap-overlayd.socket /etc/systemd/system/idmap-overlayd.socket
 sudo install -m 0644 systemd/idmap-overlayd.service /etc/systemd/system/idmap-overlayd.service
+sudo install -D -m 0644 systemd/idmap-overlayd.sysusers /etc/sysusers.d/idmap-overlayd.conf
+
+# Create the idmap-overlay group. The socket unit cannot start without it.
+sudo systemd-sysusers idmap-overlayd.conf
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now idmap-overlayd.socket
 ```
+
+If you are upgrading and `idmap-overlayd.socket` is already running, restart it so that the new socket permissions take effect:
+
+```bash
+sudo systemctl stop idmap-overlayd.service idmap-overlayd.socket
+sudo systemctl start idmap-overlayd.socket
+```
+
+### Granting Users Access (`idmap-overlay` Group)
+
+The socket `/run/idmap-overlayd.sock` is `0660` and owned by `root:idmap-overlay`, so only members of the `idmap-overlay` group (and `root`) can connect. Add each user who runs containers with `--userns=keep-id`:
+
+```bash
+sudo usermod -aG idmap-overlay <user>
+```
+
+Processes that are already running do not get the new group. This includes the user's login sessions and their systemd user manager (`user@<uid>.service`), which starts Podman user services and Quadlets and can outlive a logout. Restart both by rebooting or running the following command, which **kills all of the user's processes, including running containers**:
+
+```bash
+sudo loginctl terminate-user <user>
+```
+
+After logging in again, `id -nG` must list `idmap-overlay`. Containers in the default rootless mode do not use the daemon and need no group membership.
 
 ### Authorizing Custom Storage Roots (`--allow-root`)
 
@@ -61,6 +88,10 @@ sudo systemctl restart idmap-overlayd.service
 ```
 
 > **Note:** `--priv-mp` (default `/run/idmap-overlayd/mp`) and every ancestor directory up to `/` must have world traversal bits (`0111`, e.g. `0755`), or `idmap-overlayd` refuses to start. This is a conservative startup check: workers enter `--priv-mp` and make it their root (`pivot_root`) before they join the peer's pause user namespace, so they do not depend on these bits.
+
+> **Note:** Every `--allow-root` directory must be on a supported filesystem (see [Requirements](#requirements)). If any of them is not, `idmap-overlayd` exits with code `2` at startup and serves none of them. For example, the default unit cannot start on a host where `/home` is an indirect `autofs` mount.
+
+> **Note:** Without systemd socket activation, `--socket <PATH>` makes the daemon create the socket itself. The socket then gets the daemon's own group and mode `0660` (change the mode with `--socket-mode`). Its directory must be owned by the daemon's user and must not be writable by group or others, even if it is sticky, so `--socket /tmp/x.sock` is refused.
 
 ## Configure Rootless Podman
 
@@ -106,7 +137,7 @@ To verify the full stack against the real host kernel, host filesystem, and root
 # Spawns an isolated temporary idmap-overlayd for the smoke test:
 sudo ./scripts/root_smoke_test.sh <username> [storage-base-dir]
 
-# Or test against the live systemd socket-activated daemon:
+# Or test against the live systemd socket-activated daemon (the user must be in the idmap-overlay group):
 sudo IDMAP_OVERLAY_SOCKET=/run/idmap-overlayd.sock ./scripts/root_smoke_test.sh <username> [storage-base-dir]
 ```
 
