@@ -13,11 +13,12 @@ Type=simple
 #   ExecStart=/usr/local/bin/idmap-overlayd --priv-mp /run/idmap-overlayd/mp --allow-root /home --allow-root /ext/home
 ExecStart=/usr/local/bin/idmap-overlayd --priv-mp /run/idmap-overlayd/mp --allow-root /home
 
-# /run/idmap-overlayd and /run/idmap-overlayd/mp MUST retain world traversal bits (0755 / 0111)
-# so workers can traverse --priv-mp after dropping irreversibly into the peer's pause userns (U1).
+# /run/idmap-overlayd and /run/idmap-overlayd/mp MUST have world traversal bits (0111), or the
+# daemon's startup check of --priv-mp and its ancestors fails. UMask= does not affect
+# RuntimeDirectoryMode=. The socket, /run/idmap-overlayd.sock, is not inside these directories.
 RuntimeDirectory=idmap-overlayd idmap-overlayd/mp
 RuntimeDirectoryMode=0755
-UMask=0022
+UMask=0077
 
 # Minimal root capability set required for MOUNT_ATTR_IDMAP, /proc/<pid>/ns/user inspection,
 # throwaway U_map uid/gid_map programming, and traversing 0700 user storage directories.
@@ -31,19 +32,37 @@ NoNewPrivileges=yes
 # + setns() + openat2() + --allow-root. Do NOT enable ProtectHome=yes, ProtectSystem=strict,
 # PrivateUsers=yes, RestrictNamespaces=yes, or RestrictSUIDSGID=yes here:
 # - ProtectHome / ProtectSystem=strict hide --allow-root paths or block mounts;
-# - PrivateUsers / RestrictNamespaces block namespace transitions;
+# - PrivateUsers and RestrictNamespaces=yes block namespace transitions. RestrictNamespaces=user mnt
+#   allows the only two types the daemon uses, and it always passes the type to setns() explicitly
+#   (this setting also blocks setns() with a type of 0);
 # - RestrictSUIDSGID=yes installs a seccomp filter that unconditionally blocks openat2(2) with ENOSYS
 #   (since seccomp cannot inspect struct open_how pointers), breaking RESOLVE_BENEATH containment.
 # PrivateTmp=yes gives the daemon its own isolated /tmp mount namespace; if an operator adds
 # --allow-root /tmp in a drop-in, they must also set PrivateTmp=no so host /tmp is visible.
+# ProtectSystem=full makes only /usr, /boot, /efi, and /etc read-only, so do not put container
+# storage there.
 PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectSystem=full
+ProtectClock=yes
+ProtectHostname=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
+RestrictNamespaces=user mnt
 RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+KeyringMode=private
+
+# 1 supervisor + 2 processes (worker and helper) for each of up to 256 --max-workers, plus margin.
+TasksMax=520
+MemoryMax=128M
+LogRateLimitIntervalSec=10s
+LogRateLimitBurst=100
 
 KillMode=mixed
 TimeoutStopSec=5s
