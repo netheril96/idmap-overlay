@@ -5,5 +5,6 @@ pub mod ids;
 pub mod options;
 pub mod path_policy;
 pub mod proc_map;
+pub mod proc_status;
 pub mod proto;
 pub mod subid;
