@@ -23,6 +23,7 @@ pub mod whiteout;
 pub const DEFAULT_SOCKET_PATH: &str = "/run/idmap-overlayd.sock";
 
 /// Environment variable overriding [`DEFAULT_SOCKET_PATH`] (must be an absolute path if set).
+/// Ignored in secure-execution mode, see [`resolve_socket_path`].
 pub const ENV_SOCKET_PATH: &str = "IDMAP_OVERLAY_SOCKET";
 
 /// Default client socket receive/send timeout (longer than daemon's 10s watchdog so structured
@@ -97,11 +98,19 @@ impl Error for ClientError {}
 
 /// Resolves the daemon socket path from an optional `IDMAP_OVERLAY_SOCKET` environment value.
 ///
-/// Fails fast with [`ClientError::InvalidUsage`] (exit code `2`) if the variable is set to an
-/// empty string, contains an embedded NUL byte, or is a relative path. The latter would depend on
-/// the current directory, which Podman sets to a directory in its storage.
-pub fn resolve_socket_path_from_env(env_val: Option<&OsStr>) -> Result<PathBuf, ClientError> {
-    let Some(val) = env_val else {
+/// If `at_secure` is true, ignores `env_val`, even if it is invalid, and returns
+/// [`DEFAULT_SOCKET_PATH`]. The kernel sets `AT_SECURE` when executing the program raised its
+/// privileges (for example, if it is set-user-ID). The environment then comes from a less
+/// privileged user, who must not choose the daemon.
+///
+/// Otherwise fails fast with [`ClientError::InvalidUsage`] (exit code `2`) if the variable is set
+/// to an empty string, contains an embedded NUL byte, or is a relative path. The latter would
+/// depend on the current directory, which Podman sets to a directory in its storage.
+pub fn resolve_socket_path(
+    env_val: Option<&OsStr>,
+    at_secure: bool,
+) -> Result<PathBuf, ClientError> {
+    let Some(val) = env_val.filter(|_| !at_secure) else {
         return Ok(PathBuf::from(DEFAULT_SOCKET_PATH));
     };
     let bytes = val.as_bytes();
@@ -161,26 +170,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_socket_path_from_env_handles_unset_valid_empty_and_nul() {
+    fn resolve_socket_path_handles_unset_valid_empty_and_nul() {
         assert_eq!(
-            resolve_socket_path_from_env(None).unwrap(),
+            resolve_socket_path(None, false).unwrap(),
             PathBuf::from(DEFAULT_SOCKET_PATH)
         );
         assert_eq!(
-            resolve_socket_path_from_env(Some(OsStr::new("/tmp/custom.sock"))).unwrap(),
+            resolve_socket_path(Some(OsStr::new("/tmp/custom.sock")), false).unwrap(),
             PathBuf::from("/tmp/custom.sock")
         );
 
-        let empty_err = resolve_socket_path_from_env(Some(OsStr::new(""))).unwrap_err();
+        let empty_err = resolve_socket_path(Some(OsStr::new("")), false).unwrap_err();
         assert_eq!(empty_err.exit_code(), 2);
 
         let nul_err =
-            resolve_socket_path_from_env(Some(OsStr::from_bytes(b"/tmp/a\0b.sock"))).unwrap_err();
+            resolve_socket_path(Some(OsStr::from_bytes(b"/tmp/a\0b.sock")), false).unwrap_err();
         assert_eq!(nul_err.exit_code(), 2);
     }
 
     #[test]
-    fn resolve_socket_path_from_env_rejects_relative_paths_and_escapes_them() {
+    fn resolve_socket_path_rejects_relative_paths_and_escapes_them() {
         for (val, shown) in [
             (&b"rel.sock"[..], r#""rel.sock""#),
             (b"./sock", r#""./sock""#),
@@ -188,7 +197,7 @@ mod tests {
             (b" /run/a.sock", r#"" /run/a.sock""#),
             (b"a\x1b[31m\n\xff", r#""a\u{1b}[31m\n\xFF""#),
         ] {
-            let err = resolve_socket_path_from_env(Some(OsStr::from_bytes(val))).unwrap_err();
+            let err = resolve_socket_path(Some(OsStr::from_bytes(val)), false).unwrap_err();
             assert_eq!(
                 err,
                 ClientError::InvalidUsage(format!(
@@ -196,6 +205,23 @@ mod tests {
                 ))
             );
             assert_eq!(err.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn resolve_socket_path_ignores_any_env_value_when_at_secure() {
+        for val in [
+            None,
+            Some(&b"/tmp/custom.sock"[..]),
+            Some(b""),
+            Some(b"rel.sock"),
+            Some(b"/tmp/a\0b.sock"),
+        ] {
+            assert_eq!(
+                resolve_socket_path(val.map(OsStr::from_bytes), true),
+                Ok(PathBuf::from("/run/idmap-overlayd.sock")),
+                "{val:?}"
+            );
         }
     }
 
