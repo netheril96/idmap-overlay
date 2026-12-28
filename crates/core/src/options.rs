@@ -8,6 +8,7 @@ use crate::ids::{
     ContainerGid, ContainerId, ContainerUid, MAX_USERNS_EXTENTS, PauseGid, PauseId, PauseUid,
     PodmanMapExtent, RangeError, parse_strict_u32,
 };
+use crate::path_policy::OVERLAY_ESCAPE_CHAR;
 
 /// Maximum number of `lowerdir` layers accepted in a single overlay mount request.
 pub const MAX_LOWERS: usize = 128;
@@ -388,8 +389,8 @@ pub enum OptionsError {
     MissingTarget,
     /// `-o` option string was empty.
     EmptyOptions,
-    /// Escaped separator (`\,` or `\:`) detected before splitting `-o`.
-    EscapedSeparatorNotSupported,
+    /// Backslash (including escaped separators `\,` and `\:`) detected before splitting `-o`.
+    BackslashNotSupported,
     /// Empty comma-separated entry in `-o` (leading, trailing, or consecutive `,`).
     EmptyOptionEntry,
     /// Option key appeared more than once in `-o`.
@@ -436,8 +437,11 @@ impl fmt::Display for OptionsError {
             Self::UnexpectedArgument(arg) => write!(f, "unexpected positional argument: {arg}"),
             Self::MissingTarget => write!(f, "missing target mountpoint path"),
             Self::EmptyOptions => write!(f, "-o option string must not be empty"),
-            Self::EscapedSeparatorNotSupported => {
-                write!(f, "escaped separators (\\, or \\:) in -o are not supported")
+            Self::BackslashNotSupported => {
+                write!(
+                    f,
+                    "backslashes and escaped separators (\\, or \\:) in -o are not supported"
+                )
             }
             Self::EmptyOptionEntry => write!(f, "empty option entry in -o"),
             Self::DuplicateOption(key) => write!(f, "duplicate -o option: {key}"),
@@ -567,7 +571,7 @@ where
 
 /// Parses Podman `mount_program` CLI arguments (`argv[1..]`, excluding the program name).
 ///
-/// Enforces fail-closed validation on all flags, `-o` options, escaped separators, NUL bytes,
+/// Enforces fail-closed validation on all flags, `-o` options, backslashes, NUL bytes,
 /// layer cardinality, mutually exclusive flags, and `uidmapping`/`gidmapping` syntax & disjointness.
 pub fn parse_mount_program_args<S: AsRef<OsStr>>(
     args: &[S],
@@ -638,9 +642,9 @@ fn parse_overlay_options(opts: &str) -> Result<(OverlayMountSpec, MappingMode), 
     if opts.contains('\0') {
         return Err(OptionsError::NulByte);
     }
-    // Fail fast on escaped separators BEFORE splitting on ',' or ':'.
-    if opts.contains(r"\,") || opts.contains(r"\:") {
-        return Err(OptionsError::EscapedSeparatorNotSupported);
+    // Fail fast BEFORE splitting on ',' or ':' so escaped separators are never misparsed.
+    if opts.contains(OVERLAY_ESCAPE_CHAR) {
+        return Err(OptionsError::BackslashNotSupported);
     }
 
     let mut lowers: Option<NonEmptyVec<PathBuf>> = None;
@@ -976,16 +980,34 @@ mod tests {
     fn rejects_escaped_separators_before_splitting() {
         assert_eq!(
             parse_mount_program_args(&["-o", r"lowerdir=/a\,b:/c", "/t"]),
-            Err(OptionsError::EscapedSeparatorNotSupported)
+            Err(OptionsError::BackslashNotSupported)
         );
         assert_eq!(
             parse_mount_program_args(&["-o", r"lowerdir=/a\:b:/c", "/t"]),
-            Err(OptionsError::EscapedSeparatorNotSupported)
+            Err(OptionsError::BackslashNotSupported)
         );
         assert_eq!(
             parse_mount_program_args(&["-o", r"lowerdir=/a,upperdir=/u\,x,workdir=/w", "/t"]),
-            Err(OptionsError::EscapedSeparatorNotSupported)
+            Err(OptionsError::BackslashNotSupported)
         );
+    }
+
+    #[test]
+    fn rejects_backslash_anywhere_in_layer_paths() {
+        for path in [r"/a/.\.", r"/a/\name", r"/a/\\", r"/a/\.", r"/a\b", r"/a\"] {
+            for opts in [
+                format!("lowerdir={path}"),
+                format!("lowerdir=/l1:{path}:/l2"),
+                format!("lowerdir=/l,upperdir={path},workdir=/w"),
+                format!("lowerdir=/l,upperdir=/u,workdir={path}"),
+            ] {
+                assert_eq!(
+                    parse_mount_program_args(&["-o", &opts, "/t"]),
+                    Err(OptionsError::BackslashNotSupported),
+                    "opts {opts:?}"
+                );
+            }
+        }
     }
 
     #[test]

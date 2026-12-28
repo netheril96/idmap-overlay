@@ -4,6 +4,12 @@ use std::path::{Path, PathBuf};
 
 use crate::options::NonEmptyVec;
 
+/// Escape character that overlayfs strips from layer paths (`ovl_unescape`) before resolving them.
+///
+/// Because the kernel would open a different path than the one validated here (`.\.` becomes
+/// `..`), any path or `-o` option string containing it is rejected.
+pub(crate) const OVERLAY_ESCAPE_CHAR: char = '\\';
+
 /// Error returned while validating absolute paths, common ancestors, allow-root containment,
 /// or clean relative paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +22,8 @@ pub enum PathPolicyError {
     InvalidUtf8,
     /// Path contained an embedded NUL byte (`\0`).
     NulByte,
+    /// Path contained a backslash, which overlayfs would unescape into a different path.
+    Backslash(String),
     /// Expected an absolute path starting with `/`.
     NotAbsolute(String),
     /// Expected a clean relative path, but received an absolute or empty path.
@@ -39,6 +47,7 @@ impl fmt::Display for PathPolicyError {
             Self::NoAllowRoots => write!(f, "at least one --allow-root must be configured"),
             Self::InvalidUtf8 => write!(f, "path is not valid UTF-8"),
             Self::NulByte => write!(f, "path contains NUL byte"),
+            Self::Backslash(p) => write!(f, "path contains backslash: {p}"),
             Self::NotAbsolute(p) => write!(f, "path is not absolute: {p}"),
             Self::InvalidRelPath(p) => write!(f, "invalid relative path: {p}"),
             Self::EmptyComponent(p) => write!(f, "path contains empty component: {p}"),
@@ -60,7 +69,8 @@ impl fmt::Display for PathPolicyError {
 impl Error for PathPolicyError {}
 
 /// Validated clean relative path: either `"."` or a normalized relative path with no leading `/`,
-/// no trailing `/`, no empty components (`//`), no `.` or `..` components, and no NUL bytes.
+/// no trailing `/`, no empty components (`//`), no `.` or `..` components, and no NUL bytes
+/// or backslashes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
@@ -73,9 +83,7 @@ impl RelPath {
 
     /// Parses and validates a clean relative path string.
     pub fn parse(s: &str) -> Result<Self, PathPolicyError> {
-        if s.contains('\0') {
-            return Err(PathPolicyError::NulByte);
-        }
+        reject_forbidden_chars(s)?;
         if s == "." {
             return Ok(Self::dot());
         }
@@ -168,11 +176,20 @@ impl ValidatedRelativeLayers {
     }
 }
 
-fn parse_clean_abs_components(path: &Path) -> Result<Vec<&str>, PathPolicyError> {
-    let s = path.to_str().ok_or(PathPolicyError::InvalidUtf8)?;
+/// Rejects characters that must not appear anywhere in a layer path.
+fn reject_forbidden_chars(s: &str) -> Result<(), PathPolicyError> {
     if s.contains('\0') {
         return Err(PathPolicyError::NulByte);
     }
+    if s.contains(OVERLAY_ESCAPE_CHAR) {
+        return Err(PathPolicyError::Backslash(s.to_owned()));
+    }
+    Ok(())
+}
+
+fn parse_clean_abs_components(path: &Path) -> Result<Vec<&str>, PathPolicyError> {
+    let s = path.to_str().ok_or(PathPolicyError::InvalidUtf8)?;
+    reject_forbidden_chars(s)?;
     if !s.starts_with('/') {
         return Err(PathPolicyError::NotAbsolute(s.to_owned()));
     }
@@ -213,7 +230,7 @@ fn build_abs_path(comps: &[&str]) -> PathBuf {
 /// Computes the deepest common ancestor directory of one or more clean absolute paths.
 ///
 /// - Rejects empty slices, non-absolute paths, and paths containing `.`, `..`, empty
-///   interior components (`//`), NUL bytes, or invalid UTF-8.
+///   interior components (`//`), NUL bytes, backslashes, or invalid UTF-8.
 /// - For a single path (`n == 1`), returns that path itself (normalized without trailing `/`,
 ///   except for root `/`).
 /// - Operates strictly on path components so sibling prefixes (`/a/l1` vs `/a/l10`) resolve
@@ -283,7 +300,8 @@ pub fn match_allow_root(
 /// Computes the clean relative path from `common_base` to `target`.
 ///
 /// Returns `RelPath(".")` when `target == common_base`. Rejects paths outside `common_base`
-/// or paths containing `.`, `..`, empty components, NUL bytes, or invalid UTF-8.
+/// or paths containing `.`, `..`, empty components, NUL bytes, backslashes, or invalid
+/// UTF-8.
 pub fn relative_to_base(common_base: &Path, target: &Path) -> Result<RelPath, PathPolicyError> {
     let base_comps = parse_clean_abs_components(common_base)?;
     let target_comps = parse_clean_abs_components(target)?;
@@ -524,5 +542,48 @@ mod tests {
             Err(PathPolicyError::ParentDirComponent(_))
         ));
         assert_eq!(RelPath::parse("a\0b"), Err(PathPolicyError::NulByte));
+    }
+
+    #[test]
+    fn rel_path_parse_rejects_backslash_anywhere() {
+        for bad in [
+            r"\", r"\\", r"\.", r".\.", r"\name", r"name\", r"a\b", r"a/.\./b", r"\/a",
+        ] {
+            assert_eq!(
+                RelPath::parse(bad),
+                Err(PathPolicyError::Backslash(bad.to_owned())),
+                "input {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_path_helpers_reject_backslash_in_every_argument() {
+        let clean = Path::new("/a");
+        for bad in [r"/\", r"/\\", r"/a/\.", r"/a/.\.", r"/a/\name", r"/a\b/c"] {
+            let path = Path::new(bad);
+            let err = PathPolicyError::Backslash(bad.to_owned());
+            assert_eq!(
+                compute_common_ancestor(&[clean, path]),
+                Err(err.clone()),
+                "input {bad:?}"
+            );
+            assert_eq!(
+                match_allow_root(path, &[clean]),
+                Err(err.clone()),
+                "common_base {bad:?}"
+            );
+            assert_eq!(
+                match_allow_root(clean, &[path]),
+                Err(err.clone()),
+                "allow_root {bad:?}"
+            );
+            assert_eq!(
+                relative_to_base(path, clean),
+                Err(err.clone()),
+                "common_base {bad:?}"
+            );
+            assert_eq!(relative_to_base(clean, path), Err(err), "target {bad:?}");
+        }
     }
 }
