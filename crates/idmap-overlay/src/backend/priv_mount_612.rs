@@ -122,11 +122,20 @@ impl LayerConfigBackend for PrivMount612 {
         ns::setgroups_empty().map_err(|e| MountError::new("setgroups(0, NULL)", e))?;
         ns::setns_user(&peer_uns_fd).map_err(|e| MountError::new("setns(CLONE_NEWUSER)", e))?;
         drop(peer_uns_fd);
+        // The kernel resets the flag to `fs.suid_dumpable` when we enter a user namespace owned by
+        // another UID, and again when `setresgid` or `setresuid` changes our IDs. Clear it after
+        // each step, starting here while we still hold host UID and GID 0. A process in `U1` could
+        // still trace us between a step and its `prctl` if `fs.suid_dumpable` were 1, so that mode
+        // must also be refused.
+        ns::set_dumpable(false)
+            .map_err(|e| MountError::new("prctl(PR_SET_DUMPABLE, 0) post-setns", e))?;
 
         ns::set_keep_capabilities(true)
             .map_err(|e| MountError::new("prctl(PR_SET_KEEPCAPS, 1)", e))?;
         ns::set_resgid(worker_creds.gid)
             .map_err(|e| MountError::new("setresgid(worker_gid)", e))?;
+        ns::set_dumpable(false)
+            .map_err(|e| MountError::new("prctl(PR_SET_DUMPABLE, 0) post-setresgid", e))?;
         ns::set_resuid(worker_creds.uid)
             .map_err(|e| MountError::new("setresuid(worker_uid)", e))?;
         // Re-apply PR_SET_DUMPABLE=0 after setresuid() before regaining U1 effective caps.

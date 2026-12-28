@@ -27,7 +27,7 @@ use crate::backend::{LayerConfigBackend, WorkerPauseCreds};
 use crate::daemon::AllowRoot;
 use crate::daemon::supervisor::WorkerHandler;
 use crate::sys::mount::{AtFlags, MountAttrIdmap, OpenTreeFlags, mount_setattr_idmap, open_tree};
-use crate::sys::ns::{create_mapping_userns, lookup_username_by_uid};
+use crate::sys::ns::{create_mapping_userns, lookup_username_by_uid, set_dumpable};
 use crate::sys::openat2::{is_unlinked_or_deleted, openat2_dir_beneath, readlink_proc_fd};
 use crate::sys::sock::{
     SockRecvError, peer_cred, peer_pidfd, pidfd_is_alive, recv_with_fds, send_with_fds,
@@ -325,6 +325,10 @@ fn validate_and_prepare_layers(
 
 impl<B: LayerConfigBackend> MountWorker<B> {
     fn process_request(&mut self, cfd: &OwnedFd) -> Result<OwnedFd, WorkerOutcome> {
+        // Keep unprivileged processes from tracing this worker while it handles untrusted input.
+        set_dumpable(false)
+            .map_err(|e| WorkerOutcome::err(e, format!("prctl(PR_SET_DUMPABLE, 0) failed: {e}")))?;
+
         // 1. Apply bounded receive/send socket timeouts so a stalled client cannot hang us.
         set_socket_timeouts(cfd, self.io_timeout)
             .map_err(|e| WorkerOutcome::err(e, format!("set socket timeouts failed: {e}")))?;
@@ -511,6 +515,8 @@ impl<B: LayerConfigBackend> WorkerHandler for MountWorker<B> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use idmap_overlay_core::ids::{ContainerUid, PauseUid, PodmanMapExtent};
     use idmap_overlay_core::options::IdmapSpec;
     use idmap_overlay_core::proto::MAX_RESPONSE_WIRE_BYTES;
@@ -524,6 +530,8 @@ mod tests {
     use crate::sys::openat2::open_dir_opath;
 
     use super::*;
+
+    const ENV_WORKER_REJECTS_MALFORMED: &str = "IDMAP_OVERLAY_TEST_WORKER_REJECTS_MALFORMED";
 
     struct DummyBackend;
 
@@ -551,6 +559,32 @@ mod tests {
 
     #[test]
     fn worker_rejects_malformed_wire_frame_and_mismatched_fd_count_with_structured_err() {
+        // `handle_connection` makes its whole process non-dumpable, which hides `/proc/self` files
+        // from other tests, so run it in a process of its own.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::worker::tests::worker_rejects_malformed_requests_helper",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(ENV_WORKER_REJECTS_MALFORMED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "worker helper process failed: {stdout}"
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked as isolated subprocess by worker_rejects_malformed_wire_frame_and_mismatched_fd_count_with_structured_err"]
+    fn worker_rejects_malformed_requests_helper() {
+        if std::env::var_os(ENV_WORKER_REJECTS_MALFORMED).is_none() {
+            return;
+        }
+
         // 1. Malformed wire frame -> EINVAL response over socket.
         let (client, server) = socketpair(
             AddressFamily::UNIX,

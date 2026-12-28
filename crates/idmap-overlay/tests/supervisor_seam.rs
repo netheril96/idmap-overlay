@@ -12,25 +12,30 @@
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use idmap_overlay::backend::{LayerConfigBackend, MountError, WorkerPauseCreds};
 use idmap_overlay::daemon::supervisor::{
-    ListenerSocket, SupervisorOptions, SupervisorStats, bind_seqpacket_listener, run_supervisor,
+    ListenerSocket, SupervisorOptions, SupervisorStats, WorkerHandler, bind_seqpacket_listener,
+    run_supervisor,
 };
+use idmap_overlay::daemon::worker::MountWorker;
 use idmap_overlay::sys::ns::{fork_process, lookup_username_by_uid_isolated};
 use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, send_with_fds, set_socket_timeouts};
 use idmap_overlay_core::ids::{HostGid, HostUid};
+use idmap_overlay_core::path_policy::ValidatedRelativeLayers;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{self, Errno};
 use rustix::net::{
     AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
+    socketpair,
 };
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{
-    Pid, Resource, Rlimit, Signal, WaitOptions, WaitStatus, getgid, getpid, getrlimit, getuid,
-    kill_process, setrlimit, waitpid,
+    DumpableBehavior, Pid, Resource, Rlimit, Signal, WaitOptions, WaitStatus, dumpable_behavior,
+    getgid, getpid, getrlimit, getuid, kill_process, setrlimit, waitpid,
 };
 use rustix::thread::{CapabilitySet, capabilities};
 use tempfile::TempDir;
@@ -556,6 +561,54 @@ fn test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore() {
     assert_eq!(fs::read(&reg_path).unwrap(), b"keep");
 }
 
+/// Backend for workers that must stop before mounting.
+struct DummyBackend;
+
+impl LayerConfigBackend for DummyBackend {
+    fn configure_and_mount(
+        &self,
+        _idmap_tfd: OwnedFd,
+        _peer_uns_fd: OwnedFd,
+        _worker_creds: WorkerPauseCreds,
+        _layers: &ValidatedRelativeLayers,
+    ) -> Result<OwnedFd, MountError> {
+        Err(MountError::new("dummy", Errno::NOSYS))
+    }
+}
+
+fn test_mount_worker_disables_dumpable_before_first_receive() {
+    assert_eq!(dumpable_behavior(), Ok(DumpableBehavior::Dumpable));
+
+    let worker_pid = fork_process(|| {
+        // The child inherits the flag, so only the worker can have cleared it below.
+        assert_eq!(dumpable_behavior(), Ok(DumpableBehavior::Dumpable));
+
+        let (client, server) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        drop(client);
+        let mut worker = MountWorker {
+            allow_roots: Vec::new(),
+            subuid_path: PathBuf::from("/nonexistent-subuid"),
+            subgid_path: PathBuf::from("/nonexistent-subgid"),
+            io_timeout: Duration::from_secs(2),
+            backend: DummyBackend,
+        };
+        // The peer is already gone, so the worker returns 0 from its first receive.
+        assert_eq!(worker.handle_connection(server), 0);
+        assert_eq!(dumpable_behavior(), Ok(DumpableBehavior::NotDumpable));
+        0
+    })
+    .unwrap();
+    wait_child_success(worker_pid);
+
+    assert_eq!(dumpable_behavior(), Ok(DumpableBehavior::Dumpable));
+}
+
 fn test_daemon_binary_cli_fail_fast() {
     let bin = env!("CARGO_BIN_EXE_idmap-overlayd");
 
@@ -663,6 +716,7 @@ fn main() {
     test_sigchld_coalescing_and_zero_zombies();
     test_stalled_worker_sigkill_watchdog();
     test_graceful_shutdown_sigterm_and_panic_isolation();
+    test_mount_worker_disables_dumpable_before_first_receive();
     test_daemon_binary_cli_fail_fast();
-    println!("supervisor_seam: all 9 single-threaded supervisor/daemon tests passed");
+    println!("supervisor_seam: all 10 single-threaded supervisor/daemon tests passed");
 }
