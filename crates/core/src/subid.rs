@@ -154,21 +154,24 @@ impl<D: HostId> AllowedRanges<D> {
     }
 }
 
-fn matches_peer_key(key: &str, peer_uid: HostUid, peer_username: Option<&str>) -> bool {
-    if let Some(username) = peer_username
-        && !username.is_empty()
-        && key == username
-    {
-        return true;
-    }
-    parse_strict_u32(key).is_some_and(|uid| uid == peer_uid.raw())
+/// Returns `true` if `username` may be used as a subid lookup key.
+///
+/// An all-digit name would be read as another user's UID, `root` must never grant ranges to a
+/// peer, and an empty name or one containing `:` cannot be a valid key.
+fn is_matchable_username(username: &str) -> bool {
+    !username.is_empty()
+        && username != "root"
+        && !username.contains(':')
+        && !username.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Parses `/etc/subuid` or `/etc/subgid` content for a peer identified strictly by `HostUid`.
 ///
 /// Per `subuid(5)` and `subgid(5)`, both files are keyed by the peer's login name or numeric
-/// **UID** (never GID). `primary_id` (`cred.uid` for UIDs, `cred.gid` for GIDs) is always
-/// included as a singleton range `{primary_id, 1}` alongside any matching subordinate ranges.
+/// **UID** (never GID). A numeric key must be the canonical decimal UID (`1001`, not `01001`).
+/// Empty, all-digit, `root`, and `:`-containing usernames are ignored, leaving only the numeric
+/// key. `primary_id` (`cred.uid` for UIDs, `cred.gid` for GIDs) is always included as a singleton
+/// range `{primary_id, 1}` alongside any matching subordinate ranges.
 ///
 /// Blank lines and `#` comment lines are ignored. Lines matching other users are skipped.
 /// Any malformed line matching the peer fails closed with `SubidError::MalformedLine`.
@@ -184,6 +187,9 @@ pub fn parse_subid_ranges<D: HostId>(
             source,
         })?;
 
+    let numeric_key = peer_uid.raw().to_string();
+    let username_key = peer_username.filter(|name| is_matchable_username(name));
+
     let mut ranges = vec![primary_range];
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
 
@@ -196,7 +202,7 @@ pub fn parse_subid_ranges<D: HostId>(
 
         let mut parts = line.split(':');
         let key = parts.next().unwrap_or("");
-        if !matches_peer_key(key, peer_uid, peer_username) {
+        if key != numeric_key && Some(key) != username_key {
             continue;
         }
 
@@ -455,6 +461,68 @@ ext:231072:65536
         assert!(empty_user.contains_range(HostUid(300000), 65536));
         assert!(!empty_user.contains(HostUid(165536)));
         assert!(!empty_user.contains(HostUid(231072)));
+    }
+
+    fn key_grants_range(peer_uid: u32, peer_username: Option<&str>, key: &str) -> bool {
+        let content = format!("{key}:300000:10\n");
+        parse_subid_ranges(
+            HostUid(peer_uid),
+            peer_username,
+            HostUid(peer_uid),
+            &content,
+        )
+        .unwrap()
+        .contains_range(HostUid(300_000), 10)
+    }
+
+    #[test]
+    fn numeric_key_matches_only_canonical_decimal_uid() {
+        let cases = [
+            (1001, "1001", true),
+            (1001, "01001", false),
+            (1001, "+1001", false),
+            (1001, "-1001", false),
+            (1001, " 1001", false),
+            (1001, "4294968297", false), // 2^32 + 1001
+            (0, "0", true),
+            (0, "00", false),
+            (0, "+0", false),
+        ];
+        for (uid, key, expected) in cases {
+            assert_eq!(
+                key_grants_range(uid, None, key),
+                expected,
+                "uid {uid}, key {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_usernames_never_match_but_numeric_key_still_does() {
+        for (uid, username) in [
+            (1001, "1002"),
+            (1001, "01001"),
+            (1001, "root"),
+            (0, "root"),
+            (1001, "a:b"),
+        ] {
+            assert!(
+                !key_grants_range(uid, Some(username), username),
+                "uid {uid}, username {username:?} must not match"
+            );
+            assert!(
+                key_grants_range(uid, Some(username), &uid.to_string()),
+                "uid {uid}, username {username:?} must keep the numeric key"
+            );
+        }
+
+        // Only exact `root` and all-digit names are ambiguous.
+        for username in ["1000a", "u1000", "rootless"] {
+            assert!(
+                key_grants_range(1001, Some(username), username),
+                "username {username:?} must match"
+            );
+        }
     }
 
     #[test]
