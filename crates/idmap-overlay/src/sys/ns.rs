@@ -85,13 +85,14 @@ fn close_all_fds_except(keep_a: BorrowedFd<'_>, keep_b: BorrowedFd<'_>) {
     let close_span = |first: u32, last: u32| {
         if first <= last {
             // SAFETY: `close_range(first, last, 0)` only closes descriptors outside `{lo, hi}`
-            // in a freshly forked helper child that exits via `_exit`.
+            // in a freshly forked helper child that exits via `_exit`. Variadic `syscall` reads
+            // register-width arguments, so 32-bit integers are widened explicitly.
             let _ = unsafe {
                 libc::syscall(
                     libc::SYS_close_range,
-                    first as libc::c_uint,
-                    last as libc::c_uint,
-                    0 as libc::c_uint,
+                    first as libc::c_ulong,
+                    last as libc::c_ulong,
+                    0 as libc::c_ulong,
                 )
             };
         }

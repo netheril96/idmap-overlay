@@ -78,12 +78,13 @@ pub fn mount_setattr_idmap(
 
     // SAFETY: `dirfd` and `userns_fd` are live borrowed descriptors, `path` is a valid
     // NUL-terminated C string, and `attr` matches Linux `MOUNT_ATTR_SIZE_VER0` (32 bytes).
+    // Variadic `syscall` reads register-width arguments, so 32-bit integers are widened explicitly.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_mount_setattr,
-            dirfd.as_fd().as_raw_fd() as libc::c_int,
+            dirfd.as_fd().as_raw_fd() as libc::c_long,
             path.as_ptr(),
-            flags.bits() as libc::c_uint,
+            flags.bits() as libc::c_ulong,
             (&raw const attr).cast::<libc::c_void>(),
             size_of::<LinuxMountAttr>() as libc::size_t,
         )
