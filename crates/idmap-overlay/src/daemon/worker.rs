@@ -19,7 +19,7 @@ use idmap_overlay_core::proc_map::{UserNsMap, parse_proc_idmap};
 use idmap_overlay_core::proto::{
     MAX_REQUEST_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
 };
-use idmap_overlay_core::subid::parse_subid_ranges;
+use idmap_overlay_core::subid::{AllowedRanges, parse_subid_ranges};
 use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
 use rustix::io::Errno;
 
@@ -176,6 +176,147 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
     })
 }
 
+/// Validates every backing directory FD and pins their common ancestor beneath an allow-root.
+///
+/// Each FD must be a live directory on one filesystem owned by an authorized UID and GID, and must
+/// resolve beneath the returned common-ancestor FD to the same `(st_dev, st_ino)`.
+fn validate_and_prepare_layers(
+    req: &MountRequestWire,
+    recv_fds: &[OwnedFd],
+    allow_roots: &[AllowRoot],
+    allowed_u: &AllowedRanges<HostUid>,
+    allowed_g: &AllowedRanges<HostGid>,
+) -> Result<(OwnedFd, ValidatedRelativeLayers), WorkerOutcome> {
+    let mut layer_info: Vec<(Stat, PathBuf)> = Vec::with_capacity(recv_fds.len());
+    let mut common_dev: Option<u64> = None;
+
+    for (idx, fd) in recv_fds.iter().enumerate() {
+        let st = fstat(fd)
+            .map_err(|e| WorkerOutcome::err(e, format!("fstat on backing fd {idx} failed: {e}")))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(WorkerOutcome::err(
+                Errno::NOTDIR,
+                format!("backing fd {idx} is not a directory"),
+            ));
+        }
+        if st.st_nlink == 0 {
+            return Err(WorkerOutcome::err(
+                Errno::INVAL,
+                format!("backing fd {idx} is unlinked"),
+            ));
+        }
+        match common_dev {
+            None => common_dev = Some(st.st_dev),
+            Some(dev) if st.st_dev != dev => {
+                return Err(WorkerOutcome::err(
+                    Errno::XDEV,
+                    format!("backing fd {idx} resides on a different filesystem"),
+                ));
+            }
+            Some(_) => {}
+        }
+        if !allowed_u.contains(HostUid(st.st_uid)) || !allowed_g.contains(HostGid(st.st_gid)) {
+            return Err(WorkerOutcome::err(
+                Errno::PERM,
+                format!(
+                    "backing fd {idx} owned by unauthorized uid={} gid={}",
+                    st.st_uid, st.st_gid
+                ),
+            ));
+        }
+
+        let resolved = readlink_proc_fd(fd).map_err(|e| {
+            WorkerOutcome::err(e, format!("readlink on backing fd {idx} failed: {e}"))
+        })?;
+        if is_unlinked_or_deleted(fd, &resolved).map_err(|e| {
+            WorkerOutcome::err(e, format!("deleted-state check on fd {idx} failed: {e}"))
+        })? {
+            return Err(WorkerOutcome::err(
+                Errno::INVAL,
+                format!("backing fd {idx} refers to an unlinked/deleted directory"),
+            ));
+        }
+
+        layer_info.push((st, resolved));
+    }
+
+    let common_dev = common_dev.ok_or_else(|| {
+        WorkerOutcome::err(Errno::INVAL, "request contained zero backing layer FDs")
+    })?;
+
+    let path_refs: Vec<&Path> = layer_info.iter().map(|(_, p)| p.as_path()).collect();
+    let common_base = compute_common_ancestor(&path_refs)
+        .map_err(|e| WorkerOutcome::err(path_policy_errno(&e), format!("common ancestor: {e}")))?;
+
+    let allow_root_paths: Vec<&Path> = allow_roots.iter().map(|r| r.path.as_path()).collect();
+    let (root_idx, rel_base) = match_allow_root(&common_base, &allow_root_paths)
+        .map_err(|e| WorkerOutcome::err(path_policy_errno(&e), format!("allow-root check: {e}")))?;
+
+    // Open `common_base` strictly beneath the pinned `allow_root_fd` with RESOLVE_BENEATH |
+    // RESOLVE_NO_SYMLINKS, closing any intermediate symlink escape out of `--allow-root`.
+    let base_fd =
+        openat2_dir_beneath(&allow_roots[root_idx].fd, &rel_base, false).map_err(|e| {
+            WorkerOutcome::err(e, format!("openat2(allow_root, '{rel_base}') failed: {e}"))
+        })?;
+
+    let bst = fstat(&base_fd)
+        .map_err(|e| WorkerOutcome::err(e, format!("fstat(common_base) failed: {e}")))?;
+    if FileType::from_raw_mode(bst.st_mode) != FileType::Directory {
+        return Err(WorkerOutcome::err(
+            Errno::NOTDIR,
+            "common_base is not a directory",
+        ));
+    }
+    if bst.st_nlink == 0 {
+        return Err(WorkerOutcome::err(Errno::INVAL, "common_base is unlinked"));
+    }
+    if bst.st_dev != common_dev {
+        return Err(WorkerOutcome::err(
+            Errno::XDEV,
+            "common_base resides on a different filesystem than layers",
+        ));
+    }
+    if !allowed_u.contains(HostUid(bst.st_uid)) || !allowed_g.contains(HostGid(bst.st_gid)) {
+        return Err(WorkerOutcome::err(
+            Errno::PERM,
+            format!(
+                "common_base owned by unauthorized uid={} gid={}",
+                bst.st_uid, bst.st_gid
+            ),
+        ));
+    }
+
+    // Verify every layer FD relative to `base_fd` via openat2(RESOLVE_BENEATH |
+    // RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV) + exact (st_dev, st_ino) equality.
+    let mut rel_paths: Vec<RelPath> = Vec::with_capacity(layer_info.len());
+    for (idx, (recv_st, resolved)) in layer_info.iter().enumerate() {
+        let rel = relative_to_base(&common_base, resolved).map_err(|e| {
+            WorkerOutcome::err(path_policy_errno(&e), format!("layer {idx} relpath: {e}"))
+        })?;
+        let check_fd = openat2_dir_beneath(&base_fd, &rel, true).map_err(|e| {
+            WorkerOutcome::err(
+                e,
+                format!("openat2(base_fd, '{rel}') for layer {idx} failed: {e}"),
+            )
+        })?;
+        let check_st = fstat(&check_fd).map_err(|e| {
+            WorkerOutcome::err(e, format!("fstat(check_fd) for layer {idx} failed: {e}"))
+        })?;
+        drop(check_fd);
+
+        if (check_st.st_dev, check_st.st_ino) != (recv_st.st_dev, recv_st.st_ino) {
+            return Err(WorkerOutcome::err(
+                Errno::PERM,
+                format!("TOCTOU identity mismatch on backing layer {idx}"),
+            ));
+        }
+        rel_paths.push(rel);
+    }
+
+    let layers = build_validated_layers(req.mode(), usize::from(req.n_lowers()), rel_paths)?;
+    Ok((base_fd, layers))
+}
+
 impl<B: LayerConfigBackend> MountWorker<B> {
     fn process_request(&mut self, cfd: &OwnedFd) -> Result<OwnedFd, WorkerOutcome> {
         // 1. Apply bounded receive/send socket timeouts so a stalled client cannot hang us.
@@ -237,139 +378,13 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         })?;
 
         // 4. Validate every received layer FD, compute common_base, enforce allow-root + openat2.
-        let mut layer_info: Vec<(Stat, PathBuf)> = Vec::with_capacity(recv_fds.len());
-        let mut common_dev: Option<u64> = None;
-
-        for (idx, fd) in recv_fds.iter().enumerate() {
-            let st = fstat(fd).map_err(|e| {
-                WorkerOutcome::err(e, format!("fstat on backing fd {idx} failed: {e}"))
-            })?;
-            if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-                return Err(WorkerOutcome::err(
-                    Errno::NOTDIR,
-                    format!("backing fd {idx} is not a directory"),
-                ));
-            }
-            if st.st_nlink == 0 {
-                return Err(WorkerOutcome::err(
-                    Errno::INVAL,
-                    format!("backing fd {idx} is unlinked"),
-                ));
-            }
-            match common_dev {
-                None => common_dev = Some(st.st_dev),
-                Some(dev) if st.st_dev != dev => {
-                    return Err(WorkerOutcome::err(
-                        Errno::XDEV,
-                        format!("backing fd {idx} resides on a different filesystem"),
-                    ));
-                }
-                Some(_) => {}
-            }
-            if !allowed_u.contains(HostUid(st.st_uid)) || !allowed_g.contains(HostGid(st.st_gid)) {
-                return Err(WorkerOutcome::err(
-                    Errno::PERM,
-                    format!(
-                        "backing fd {idx} owned by unauthorized uid={} gid={}",
-                        st.st_uid, st.st_gid
-                    ),
-                ));
-            }
-
-            let resolved = readlink_proc_fd(fd).map_err(|e| {
-                WorkerOutcome::err(e, format!("readlink on backing fd {idx} failed: {e}"))
-            })?;
-            if is_unlinked_or_deleted(fd, &resolved).map_err(|e| {
-                WorkerOutcome::err(e, format!("deleted-state check on fd {idx} failed: {e}"))
-            })? {
-                return Err(WorkerOutcome::err(
-                    Errno::INVAL,
-                    format!("backing fd {idx} refers to an unlinked/deleted directory"),
-                ));
-            }
-
-            layer_info.push((st, resolved));
-        }
-
-        let common_dev = common_dev.ok_or_else(|| {
-            WorkerOutcome::err(Errno::INVAL, "request contained zero backing layer FDs")
-        })?;
-
-        let path_refs: Vec<&Path> = layer_info.iter().map(|(_, p)| p.as_path()).collect();
-        let common_base = compute_common_ancestor(&path_refs).map_err(|e| {
-            WorkerOutcome::err(path_policy_errno(&e), format!("common ancestor: {e}"))
-        })?;
-
-        let allow_root_paths: Vec<&Path> =
-            self.allow_roots.iter().map(|r| r.path.as_path()).collect();
-        let (root_idx, rel_base) =
-            match_allow_root(&common_base, &allow_root_paths).map_err(|e| {
-                WorkerOutcome::err(path_policy_errno(&e), format!("allow-root check: {e}"))
-            })?;
-
-        // Open `common_base` strictly beneath the pinned `allow_root_fd` with RESOLVE_BENEATH |
-        // RESOLVE_NO_SYMLINKS, closing any intermediate symlink escape out of `--allow-root`.
-        let base_fd = openat2_dir_beneath(&self.allow_roots[root_idx].fd, &rel_base, false)
-            .map_err(|e| {
-                WorkerOutcome::err(e, format!("openat2(allow_root, '{rel_base}') failed: {e}"))
-            })?;
-
-        let bst = fstat(&base_fd)
-            .map_err(|e| WorkerOutcome::err(e, format!("fstat(common_base) failed: {e}")))?;
-        if FileType::from_raw_mode(bst.st_mode) != FileType::Directory {
-            return Err(WorkerOutcome::err(
-                Errno::NOTDIR,
-                "common_base is not a directory",
-            ));
-        }
-        if bst.st_nlink == 0 {
-            return Err(WorkerOutcome::err(Errno::INVAL, "common_base is unlinked"));
-        }
-        if bst.st_dev != common_dev {
-            return Err(WorkerOutcome::err(
-                Errno::XDEV,
-                "common_base resides on a different filesystem than layers",
-            ));
-        }
-        if !allowed_u.contains(HostUid(bst.st_uid)) || !allowed_g.contains(HostGid(bst.st_gid)) {
-            return Err(WorkerOutcome::err(
-                Errno::PERM,
-                format!(
-                    "common_base owned by unauthorized uid={} gid={}",
-                    bst.st_uid, bst.st_gid
-                ),
-            ));
-        }
-
-        // Verify every layer FD relative to `base_fd` via openat2(RESOLVE_BENEATH |
-        // RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV) + exact (st_dev, st_ino) equality.
-        let mut rel_paths: Vec<RelPath> = Vec::with_capacity(layer_info.len());
-        for (idx, (recv_st, resolved)) in layer_info.iter().enumerate() {
-            let rel = relative_to_base(&common_base, resolved).map_err(|e| {
-                WorkerOutcome::err(path_policy_errno(&e), format!("layer {idx} relpath: {e}"))
-            })?;
-            let check_fd = openat2_dir_beneath(&base_fd, &rel, true).map_err(|e| {
-                WorkerOutcome::err(
-                    e,
-                    format!("openat2(base_fd, '{rel}') for layer {idx} failed: {e}"),
-                )
-            })?;
-            let check_st = fstat(&check_fd).map_err(|e| {
-                WorkerOutcome::err(e, format!("fstat(check_fd) for layer {idx} failed: {e}"))
-            })?;
-            drop(check_fd);
-
-            if (check_st.st_dev, check_st.st_ino) != (recv_st.st_dev, recv_st.st_ino) {
-                return Err(WorkerOutcome::err(
-                    Errno::PERM,
-                    format!("TOCTOU identity mismatch on backing layer {idx}"),
-                ));
-            }
-            rel_paths.push(rel);
-        }
-
-        let validated_layers =
-            build_validated_layers(req.mode(), usize::from(req.n_lowers()), rel_paths)?;
+        let (base_fd, validated_layers) = validate_and_prepare_layers(
+            &req,
+            &recv_fds,
+            &self.allow_roots,
+            &allowed_u,
+            &allowed_g,
+        )?;
 
         // 5. Create throwaway mapping userns `U_map`.
         let umap_fd =
@@ -494,8 +509,12 @@ mod tests {
     use idmap_overlay_core::options::IdmapSpec;
     use idmap_overlay_core::proto::MAX_RESPONSE_WIRE_BYTES;
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    use rustix::process::{getgid, getuid};
+    use tempfile::TempDir;
 
     use crate::backend::MountError;
+    use crate::daemon::open_allow_roots;
+    use crate::sys::openat2::open_dir_opath;
 
     use super::*;
 
@@ -629,29 +648,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn worker_rejects_non_dir_unlinked_dir_and_outside_allow_root_backing_fds() {
-        use idmap_overlay_core::ids::{ContainerGid, PauseGid};
-        use rustix::process::{getgid, getuid};
-        use tempfile::TempDir;
-
-        use crate::daemon::open_allow_roots;
-        use crate::sys::openat2::open_dir_opath;
-
-        // Exercise the real peer-auth + backing-FD policy pipeline on the current unprivileged user.
-        if getuid().is_root() || getgid().is_root() {
-            return;
+    /// Returns ranges covering only the current user, or `None` as root (ID 0 is never allowed).
+    fn own_allowed_ranges() -> Option<(AllowedRanges<HostUid>, AllowedRanges<HostGid>)> {
+        let (uid, gid) = (getuid(), getgid());
+        if uid.is_root() || gid.is_root() {
+            return None;
         }
-        let uid = getuid().as_raw();
-        let gid = getgid().as_raw();
+        let uid = HostUid(uid.as_raw());
+        let gid = HostGid(gid.as_raw());
+        Some((
+            parse_subid_ranges(uid, None, uid, "").unwrap(),
+            parse_subid_ranges(uid, None, gid, "").unwrap(),
+        ))
+    }
 
+    fn read_only_request(n_lowers: u16) -> MountRequestWire {
         let idmaps = IdmapSpec::new(
-            vec![PodmanMapExtent::new(ContainerUid(uid), PauseUid(uid), 1).unwrap()],
-            vec![PodmanMapExtent::new(ContainerGid(gid), PauseGid(gid), 1).unwrap()],
+            vec![PodmanMapExtent::new(ContainerUid(0), PauseUid(1), 1).unwrap()],
+            vec![],
         )
         .unwrap();
-        let req = MountRequestWire::new(WireOverlayMode::ReadOnly, 1, idmaps).unwrap();
-        let req_bytes = req.encode();
+        MountRequestWire::new(WireOverlayMode::ReadOnly, n_lowers, idmaps).unwrap()
+    }
+
+    #[test]
+    fn worker_rejects_non_dir_unlinked_dir_and_outside_allow_root_backing_fds() {
+        let Some((allowed_u, allowed_g)) = own_allowed_ranges() else {
+            return;
+        };
+        let req = read_only_request(1);
 
         let tmp = TempDir::new().unwrap();
         let allowed_dir = tmp.path().join("allowed");
@@ -661,14 +686,22 @@ mod tests {
         fs::create_dir_all(&unlinked_dir).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
         fs::write(&regular_file, b"not-a-dir").unwrap();
+        let allow_roots = open_allow_roots(std::slice::from_ref(&allowed_dir)).unwrap();
 
-        let make_worker = || MountWorker {
-            allow_roots: open_allow_roots(std::slice::from_ref(&allowed_dir)).unwrap(),
-            subuid_path: PathBuf::from("/nonexistent-subuid"),
-            subgid_path: PathBuf::from("/nonexistent-subgid"),
-            io_timeout: Duration::from_secs(2),
-            backend: DummyBackend,
-        };
+        let assert_rejected =
+            |fd: OwnedFd, want_errno: Errno, want_message: &str| match validate_and_prepare_layers(
+                &req,
+                &[fd],
+                &allow_roots,
+                &allowed_u,
+                &allowed_g,
+            ) {
+                Err(WorkerOutcome::Error { errno, message }) => {
+                    assert_eq!(errno, want_errno, "got: {message}");
+                    assert!(message.contains(want_message), "got: {message}");
+                }
+                other => panic!("expected {want_errno:?} error, got: {other:?}"),
+            };
 
         // 1. Regular file FD -> ENOTDIR
         let reg_fd = openat(
@@ -678,66 +711,48 @@ mod tests {
             Mode::empty(),
         )
         .unwrap();
-        let (client, server) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
-        send_with_fds(&client, &req_bytes, &[reg_fd.as_fd()]).unwrap();
-        assert_eq!(make_worker().handle_connection(server), 1);
-        let (resp_bytes, resp_fds) = recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap();
-        assert!(resp_fds.is_empty());
-        match MountResponseWire::decode(&resp_bytes).unwrap() {
-            MountResponseWire::Err { errno, message } => {
-                assert_eq!(errno, Errno::NOTDIR.raw_os_error());
-                assert!(message.contains("not a directory"), "got: {message}");
-            }
-            MountResponseWire::Ok => panic!("expected ENOTDIR error"),
-        }
+        assert_rejected(reg_fd, Errno::NOTDIR, "not a directory");
 
         // 2. Unlinked directory FD (st_nlink == 0) -> EINVAL
         let unlinked_fd = open_dir_opath(&unlinked_dir).unwrap();
         fs::remove_dir(&unlinked_dir).unwrap();
-        let (client, server) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
-        send_with_fds(&client, &req_bytes, &[unlinked_fd.as_fd()]).unwrap();
-        assert_eq!(make_worker().handle_connection(server), 1);
-        let (resp_bytes, resp_fds) = recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap();
-        assert!(resp_fds.is_empty());
-        match MountResponseWire::decode(&resp_bytes).unwrap() {
-            MountResponseWire::Err { errno, message } => {
-                assert_eq!(errno, Errno::INVAL.raw_os_error());
-                assert!(message.contains("unlinked"), "got: {message}");
-            }
-            MountResponseWire::Ok => panic!("expected EINVAL error"),
-        }
+        assert_rejected(unlinked_fd, Errno::INVAL, "unlinked");
 
         // 3. Directory outside `--allow-root` (sibling prefix `allowed2` vs `allowed`) -> EPERM
         let outside_fd = open_dir_opath(&outside_dir).unwrap();
-        let (client, server) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
+        assert_rejected(outside_fd, Errno::PERM, "allow-root");
+    }
+
+    #[test]
+    fn validate_and_prepare_layers_pins_common_base_and_returns_relative_layers() {
+        let Some((allowed_u, allowed_g)) = own_allowed_ranges() else {
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("store");
+        fs::create_dir_all(base.join("l1")).unwrap();
+        fs::create_dir_all(base.join("l2/diff")).unwrap();
+        let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+        let fds = ["l1", "l2/diff"].map(|rel| open_dir_opath(base.join(rel)).unwrap());
+
+        let (base_fd, layers) = validate_and_prepare_layers(
+            &read_only_request(2),
+            &fds,
+            &allow_roots,
+            &allowed_u,
+            &allowed_g,
         )
         .unwrap();
-        send_with_fds(&client, &req_bytes, &[outside_fd.as_fd()]).unwrap();
-        assert_eq!(make_worker().handle_connection(server), 1);
-        let (resp_bytes, resp_fds) = recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap();
-        assert!(resp_fds.is_empty());
-        match MountResponseWire::decode(&resp_bytes).unwrap() {
-            MountResponseWire::Err { errno, message } => {
-                assert_eq!(errno, Errno::PERM.raw_os_error());
-                assert!(message.contains("allow-root"), "got: {message}");
+
+        let got = fstat(&base_fd).unwrap();
+        let want = fstat(open_dir_opath(&base).unwrap()).unwrap();
+        assert_eq!((got.st_dev, got.st_ino), (want.st_dev, want.st_ino));
+        let lowers = ["l1", "l2/diff"].map(|rel| RelPath::parse(rel).unwrap());
+        assert_eq!(
+            layers,
+            ValidatedRelativeLayers::ReadOnly {
+                lowers: NonEmptyVec::new(lowers.to_vec()).unwrap(),
             }
-            MountResponseWire::Ok => panic!("expected EPERM error"),
-        }
+        );
     }
 }
