@@ -164,6 +164,31 @@ fn close_all_fds_except(keep_a: BorrowedFd<'_>, keep_b: BorrowedFd<'_>) {
     }
 }
 
+/// Closes every file descriptor numbered `min_fd` or higher using Linux `close_range(2)`.
+///
+/// Intended strictly for a single sweep at process startup, before this process owns any descriptor
+/// `>= min_fd`. Calling it later would close descriptors behind the back of their owners, which
+/// could then close or use an unrelated descriptor that reused the number.
+#[allow(unsafe_code)]
+pub(crate) fn close_fds_from(min_fd: u32) -> io::Result<()> {
+    // SAFETY: `close_range` accesses no user memory. The caller guarantees that nothing in this
+    // process owns a descriptor `>= min_fd`. Variadic `syscall` reads register-width arguments, so
+    // 32-bit integers are widened explicitly.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            min_fd as libc::c_ulong,
+            u32::MAX as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if rc < 0 {
+        Err(super::last_os_errno())
+    } else {
+        Ok(())
+    }
+}
+
 /// RAII guard guaranteeing the throwaway `U_map` helper child is always released and reaped
 /// even if writing `/proc/<pid>/{uid,gid}_map` or opening `/proc/<pid>/ns/user` fails.
 struct UserNsHelperGuard {

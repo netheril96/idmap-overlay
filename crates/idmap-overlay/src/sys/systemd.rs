@@ -7,16 +7,21 @@ use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd};
+use rustix::io::{self, Errno, FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::net::sockopt::{socket_acceptconn, socket_domain, socket_type};
 use rustix::net::{AddressFamily, SocketType};
 use rustix::process::getpid;
+
+use super::ns::close_fds_from;
 
 /// First file descriptor passed by systemd socket activation (`SD_LISTEN_FDS_START`).
 pub const SD_LISTEN_FDS_START: u32 = 3;
 
 /// Process-wide single-ownership guard ensuring FD 3 cannot be wrapped in `OwnedFd` twice.
 static SYSTEMD_LISTENER_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Process-wide latch allowing [`claim_systemd_listener_and_sweep_fds`] to run only once.
+static STARTUP_FD_INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Outcome of parsing systemd `LISTEN_PID` and `LISTEN_FDS` environment variables.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -41,7 +46,7 @@ pub enum SystemdError {
     MissingListenPid,
     /// `LISTEN_FDS` exceeded 1 (only a single activated listener socket is supported).
     TooManyFds(u32),
-    /// [`take_systemd_listener_fd`] was called more than once after activating FD `3`.
+    /// FD `3` was already claimed, or [`claim_systemd_listener_and_sweep_fds`] was already called.
     AlreadyTaken,
     /// Descriptor had `FD_CLOEXEC` set, so it was opened by this process rather than inherited.
     UnexpectedCloexec,
@@ -70,7 +75,7 @@ impl fmt::Display for SystemdError {
                     "LISTEN_FDS={n} unsupported (expected 0 or 1 listening socket)"
                 )
             }
-            Self::AlreadyTaken => write!(f, "systemd listener FD was already taken"),
+            Self::AlreadyTaken => write!(f, "systemd listener FD setup was already done"),
             Self::UnexpectedCloexec => {
                 write!(
                     f,
@@ -256,11 +261,52 @@ pub fn take_systemd_listener_fd() -> Result<Option<OwnedFd>, SystemdError> {
     }
 }
 
+/// Claims the systemd listener like [`take_systemd_listener_fd`], then closes every other inherited
+/// descriptor: FD `4` and above if a listener was claimed, FD `3` and above otherwise.
+///
+/// Must be called first thing at startup, before this process opens any descriptor it means to
+/// keep. The kernel cannot tell an inherited descriptor from one this process opened without
+/// `O_CLOEXEC`, so nothing here can detect a call made too late.
+///
+/// Runs at most once per process: any later call returns `Err(SystemdError::AlreadyTaken)` without
+/// closing anything, whatever the first call returned. If claiming the listener fails, nothing is
+/// closed. If closing fails, the claimed listener is closed and the error is returned.
+pub fn claim_systemd_listener_and_sweep_fds() -> Result<Option<OwnedFd>, SystemdError> {
+    claim_and_sweep_with(
+        &STARTUP_FD_INIT_DONE,
+        take_systemd_listener_fd,
+        close_fds_from,
+    )
+}
+
+/// Implements [`claim_systemd_listener_and_sweep_fds`] with an injected latch, claim, and sweep.
+fn claim_and_sweep_with<T>(
+    init_done: &AtomicBool,
+    claim: impl FnOnce() -> Result<Option<T>, SystemdError>,
+    sweep: impl FnOnce(u32) -> io::Result<()>,
+) -> Result<Option<T>, SystemdError> {
+    if init_done
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(SystemdError::AlreadyTaken);
+    }
+
+    let listener = claim()?;
+    let min_fd = match listener {
+        Some(_) => SD_LISTEN_FDS_START + 1,
+        None => SD_LISTEN_FDS_START,
+    };
+    sweep(min_fd).map_err(SystemdError::Io)?;
+    Ok(listener)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
     use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
     use std::path::Path;
+    use std::rc::Rc;
 
     use rustix::net::{SocketAddrUnix, SocketAddrV4, SocketFlags, bind, listen, socket_with};
     use rustix::pipe::{PipeFlags, pipe_with};
@@ -481,5 +527,66 @@ mod tests {
         let inherited =
             listening_seqpacket(&tmp.path().join("inherited.sock"), SocketFlags::empty());
         claim_listener_fd_once(&taken, inherited.into_raw_fd()).unwrap();
+    }
+
+    /// Asserts that a latched `init_done` rejects another call before it claims or sweeps.
+    fn assert_second_call_is_rejected(init_done: &AtomicBool) {
+        assert_eq!(
+            claim_and_sweep_with::<()>(
+                init_done,
+                || panic!("second call must not claim"),
+                |_| panic!("second call must not sweep"),
+            ),
+            Err(SystemdError::AlreadyTaken)
+        );
+    }
+
+    #[test]
+    fn claim_and_sweep_with_sweeps_above_claimed_fds_exactly_once() {
+        for (claimed, expected_min_fd) in [(Some("listener"), 4), (None, 3)] {
+            let init_done = AtomicBool::new(false);
+            let mut swept_from = None;
+            let result = claim_and_sweep_with(
+                &init_done,
+                || Ok(claimed),
+                |min_fd| {
+                    swept_from = Some(min_fd);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Ok(claimed));
+            assert_eq!(swept_from, Some(expected_min_fd));
+            assert_second_call_is_rejected(&init_done);
+        }
+    }
+
+    #[test]
+    fn claim_and_sweep_with_skips_sweep_when_claim_fails() {
+        for err in [
+            SystemdError::UnexpectedCloexec,
+            SystemdError::TooManyFds(2),
+            SystemdError::AlreadyTaken,
+        ] {
+            let init_done = AtomicBool::new(false);
+            let result = claim_and_sweep_with::<()>(
+                &init_done,
+                || Err(err.clone()),
+                |_| panic!("failed claim must not sweep"),
+            );
+            assert_eq!(result, Err(err));
+            assert_second_call_is_rejected(&init_done);
+        }
+    }
+
+    #[test]
+    fn claim_and_sweep_with_drops_claimed_listener_when_sweep_fails() {
+        let listener = Rc::new(());
+        for claimed in [Some(Rc::clone(&listener)), None] {
+            let init_done = AtomicBool::new(false);
+            let result = claim_and_sweep_with(&init_done, || Ok(claimed), |_| Err(Errno::NOSYS));
+            assert_eq!(result, Err(SystemdError::Io(Errno::NOSYS)));
+            assert_eq!(Rc::strong_count(&listener), 1);
+            assert_second_call_is_rejected(&init_done);
+        }
     }
 }
