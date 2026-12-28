@@ -1045,8 +1045,10 @@ fn run_all_u0_scenarios() {
         assert_eq!(out_n1.status.code(), Some(1));
         let n1_err = String::from_utf8_lossy(&out_n1.stderr);
         assert!(
-            n1_err.contains("CMD_CREATE")
-                && n1_err.contains(&format!("errno {}", Errno::INVAL.raw_os_error())),
+            n1_err.contains(&format!(
+                "(errno {}): overlay mount failed",
+                Errno::INVAL.raw_os_error()
+            )),
             "expected kernel CMD_CREATE EINVAL (not EPERM on root_parent), got: {n1_err}"
         );
 
@@ -1138,32 +1140,37 @@ fn run_all_u0_scenarios() {
         .unwrap();
 
         // Scenario 9: Security & fail-closed negative E2E tests against live daemon.
-        let eperm_str = format!("errno {}", Errno::PERM.raw_os_error());
+        // Every rejected backing directory must get the same reply, whatever the reason.
+        const DIR_REJECTED: &str = "backing directory rejected";
         let neg_cases = [
             (
                 "forged out-of-range mapping",
                 format!("lowerdir={ALLOW_ROOT}/t_sib/l1,uidmapping=:0:99999:1,gidmapping=:0:0:1"),
+                "uid map composition rejected",
             ),
             (
                 "unauthorized host-root (0:0) dir",
                 format!(
                     "lowerdir={ALLOW_ROOT}/root_owned_dir,uidmapping=:{keepid_opt},gidmapping=:{keepid_opt}"
                 ),
+                DIR_REJECTED,
             ),
             (
                 "peer-owned dir outside --allow-root",
                 format!(
                     "lowerdir=/mnt/outside_user,uidmapping=:{keepid_opt},gidmapping=:{keepid_opt}"
                 ),
+                DIR_REJECTED,
             ),
             (
                 "symlink escape out of --allow-root",
                 format!(
                     "lowerdir={ALLOW_ROOT}/escape_box/link,uidmapping=:{keepid_opt},gidmapping=:{keepid_opt}"
                 ),
+                DIR_REJECTED,
             ),
         ];
-        for (label, opts) in &neg_cases {
+        for (label, opts, message) in &neg_cases {
             let out = run_client(
                 MAIN_SOCK,
                 None,
@@ -1177,8 +1184,11 @@ fn run_all_u0_scenarios() {
             );
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
-                stderr.contains(&eperm_str),
-                "Scenario 9 ({label}) expected EPERM ({eperm_str}), got: {stderr}"
+                stderr.trim_end().ends_with(&format!(
+                    "(errno {}): {message}",
+                    Errno::PERM.raw_os_error()
+                )),
+                "Scenario 9 ({label}) expected EPERM and '{message}', got: {stderr}"
             );
         }
 

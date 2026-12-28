@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use idmap_overlay_core::compose::{ComposeError, choose_worker_pause_id, compose_idmap};
-use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
+use idmap_overlay_core::ids::{HostGid, HostId, HostUid, PauseGid, PauseUid};
 use idmap_overlay_core::mount_policy::{
     MountPolicyError, MountSummary, PropagatedMountFlags, check_init_path_mounts,
     evaluate_peer_layer_mounts, has_blocking_init_submount, has_blocking_peer_submount,
@@ -31,9 +31,9 @@ use idmap_overlay_core::subid::{AllowedRanges, parse_subid_ranges};
 use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
 use rustix::io::Errno;
 
-use crate::backend::{LayerConfigBackend, WorkerPauseCreds};
+use crate::backend::{LayerConfigBackend, MountError, WorkerPauseCreds};
 use crate::daemon::supervisor::WorkerHandler;
-use crate::daemon::{AllowRoot, SUID_DUMPABLE_PATH, check_suid_dumpable_at};
+use crate::daemon::{AllowRoot, SUID_DUMPABLE_PATH, StartupError, check_suid_dumpable_at};
 use crate::sys::mount::{AtFlags, MountAttrIdmap, OpenTreeFlags, mount_setattr_idmap, open_tree};
 use crate::sys::ns::{
     create_mapping_userns, get_mntns_id, lookup_username_by_uid, pidfd_get_mnt_ns,
@@ -87,6 +87,36 @@ impl WorkerOutcome {
             message: message.into(),
         }
     }
+
+    /// Replaces the message of an error, keeping its errno.
+    fn with_message(self, message: &str) -> Self {
+        match self {
+            Self::PeerClosed => Self::PeerClosed,
+            Self::Error { errno, .. } => Self::err(errno, message),
+        }
+    }
+}
+
+/// Returns the reply for a request whose backing directories were rejected for any reason.
+///
+/// It is always the same, because the peer could otherwise use the daemon to learn about files and
+/// mounts that it cannot access itself.
+fn backing_dir_rejected() -> WorkerOutcome {
+    WorkerOutcome::err(Errno::PERM, "backing directory rejected")
+}
+
+/// Returns the reply for a failure to create the overlay, without the backend's diagnostics.
+fn overlay_mount_failed(err: &MountError) -> WorkerOutcome {
+    WorkerOutcome::err(err.errno(), "overlay mount failed")
+}
+
+/// Returns the reply for a request refused because of `fs.suid_dumpable`.
+fn suid_dumpable_refused(err: &StartupError) -> WorkerOutcome {
+    let message = match err {
+        StartupError::UnsafeSuidDumpable(err) => format!("refusing request: {err}"),
+        _ => "refusing request: failed to read fs.suid_dumpable".to_owned(),
+    };
+    WorkerOutcome::err(Errno::PERM, message)
 }
 
 fn compose_error_errno(err: &ComposeError) -> Errno {
@@ -126,15 +156,27 @@ fn io_err_to_errno(err: &std::io::Error) -> Errno {
         .map_or(Errno::IO, Errno::from_raw_os_error)
 }
 
-fn read_optional_subid_file(path: &Path) -> Result<String, WorkerOutcome> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(content),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(WorkerOutcome::err(
-            io_err_to_errno(&e),
-            format!("failed reading {}: {e}", path.display()),
-        )),
-    }
+/// Reads the IDs that `/etc/subuid` or `/etc/subgid`, called `kind` in errors, allows the user
+/// `uid` to use, in addition to `primary_id`. A missing file allows no others.
+fn read_allowed_ranges<D: HostId>(
+    path: &Path,
+    kind: &str,
+    uid: HostUid,
+    username: Option<&str>,
+    primary_id: D,
+) -> Result<AllowedRanges<D>, WorkerOutcome> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(WorkerOutcome::err(
+                io_err_to_errno(&e),
+                format!("failed to read {kind} file"),
+            ));
+        }
+    };
+    parse_subid_ranges(uid, username, primary_id, &content)
+        .map_err(|_| WorkerOutcome::err(Errno::PERM, format!("{kind} policy error")))
 }
 
 /// Identity and namespace state of a peer that passed [`authenticate_peer`].
@@ -160,9 +202,9 @@ impl PeerNamespaces {
     fn open(pidfd: &OwnedFd) -> Result<Self, WorkerOutcome> {
         Ok(Self {
             user: pidfd_get_user_ns(pidfd)
-                .map_err(|e| WorkerOutcome::err(e, format!("open peer userns failed: {e}")))?,
+                .map_err(|e| WorkerOutcome::err(e, "failed to open peer user namespace"))?,
             mnt: pidfd_get_mnt_ns(pidfd)
-                .map_err(|e| WorkerOutcome::err(e, format!("open peer mntns failed: {e}")))?,
+                .map_err(|e| WorkerOutcome::err(e, "failed to open peer mount namespace"))?,
         })
     }
 }
@@ -177,7 +219,7 @@ fn verify_peer_namespaces(
     let identity = |fd: &OwnedFd| {
         fstat(fd)
             .map(|st| (st.st_dev, st.st_ino))
-            .map_err(|e| WorkerOutcome::err(e, format!("fstat on namespace failed: {e}")))
+            .map_err(|e| WorkerOutcome::err(e, "failed to identify namespace"))
     };
     verify_ns_bracket(
         identity(&before.user)?,
@@ -207,7 +249,7 @@ fn check_peer_status(status: &[u8], expected_uid: HostUid) -> Result<u64, Worker
 /// namespaces, so the ID maps and capabilities are known to belong to the returned user namespace.
 fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> {
     let cred =
-        peer_cred(cfd).map_err(|e| WorkerOutcome::err(e, format!("SO_PEERCRED failed: {e}")))?;
+        peer_cred(cfd).map_err(|e| WorkerOutcome::err(e, "failed to get peer credentials"))?;
     if cred.uid == HostUid(0) {
         return Err(WorkerOutcome::err(
             Errno::PERM,
@@ -215,11 +257,8 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         ));
     }
 
-    let pidfd =
-        peer_pidfd(cfd).map_err(|e| WorkerOutcome::err(e, format!("SO_PEERPIDFD failed: {e}")))?;
-    if !pidfd_is_alive(&pidfd)
-        .map_err(|e| WorkerOutcome::err(e, format!("pidfd liveness check failed: {e}")))?
-    {
+    let pidfd = peer_pidfd(cfd).map_err(|e| WorkerOutcome::err(e, "failed to get peer pidfd"))?;
+    if !pidfd_is_alive(&pidfd).map_err(|e| WorkerOutcome::err(e, "peer liveness check failed"))? {
         return Err(WorkerOutcome::err(
             Errno::SRCH,
             "peer exited before authentication",
@@ -230,29 +269,15 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
     let namespaces = PeerNamespaces::open(&pidfd)?;
 
     let raw_pid = cred.pid.as_raw_nonzero().get();
-    let uid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/uid_map")).map_err(|e| {
-        WorkerOutcome::err(
-            io_err_to_errno(&e),
-            format!("read peer /proc/{raw_pid}/uid_map failed: {e}"),
-        )
-    })?;
-    let gid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/gid_map")).map_err(|e| {
-        WorkerOutcome::err(
-            io_err_to_errno(&e),
-            format!("read peer /proc/{raw_pid}/gid_map failed: {e}"),
-        )
-    })?;
-    let status = fs::read(format!("/proc/{raw_pid}/status")).map_err(|e| {
-        WorkerOutcome::err(
-            io_err_to_errno(&e),
-            format!("read peer /proc/{raw_pid}/status failed: {e}"),
-        )
-    })?;
+    let uid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/uid_map"))
+        .map_err(|e| WorkerOutcome::err(io_err_to_errno(&e), "failed to read peer uid_map"))?;
+    let gid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/gid_map"))
+        .map_err(|e| WorkerOutcome::err(io_err_to_errno(&e), "failed to read peer gid_map"))?;
+    let status = fs::read(format!("/proc/{raw_pid}/status"))
+        .map_err(|e| WorkerOutcome::err(io_err_to_errno(&e), "failed to read peer status"))?;
 
     let namespaces_after = PeerNamespaces::open(&pidfd)?;
-    if !pidfd_is_alive(&pidfd)
-        .map_err(|e| WorkerOutcome::err(e, format!("pidfd post-auth check failed: {e}")))?
-    {
+    if !pidfd_is_alive(&pidfd).map_err(|e| WorkerOutcome::err(e, "peer liveness check failed"))? {
         return Err(WorkerOutcome::err(
             Errno::SRCH,
             "peer exited during authentication",
@@ -266,16 +291,17 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| WorkerOutcome::err(e, format!("open own userns failed: {e}")))?;
+    .map_err(|e| WorkerOutcome::err(e, "failed to open own user namespace"))?;
     verify_peer_namespaces(&namespaces, &namespaces_after, &self_userns)?;
-    let cap_eff = check_peer_status(&status, cred.uid)?;
+    let cap_eff = check_peer_status(&status, cred.uid)
+        .map_err(|e| e.with_message("peer lacks the required credentials"))?;
     let mnt_ns_id = get_mntns_id(&namespaces.mnt)
-        .map_err(|e| WorkerOutcome::err(e, format!("get peer mntns ID failed: {e}")))?;
+        .map_err(|e| WorkerOutcome::err(e, "failed to identify peer mount namespace"))?;
 
     let uid_map = parse_proc_idmap(&uid_map_text)
-        .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer uid_map: {e}")))?;
+        .map_err(|_| WorkerOutcome::err(Errno::INVAL, "invalid peer uid_map"))?;
     let gid_map = parse_proc_idmap(&gid_map_text)
-        .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer gid_map: {e}")))?;
+        .map_err(|_| WorkerOutcome::err(Errno::INVAL, "invalid peer gid_map"))?;
 
     Ok(AuthenticatedPeer {
         uid: cred.uid,
@@ -672,12 +698,11 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         suid_dumpable_path: &Path,
     ) -> Result<OwnedFd, WorkerOutcome> {
         // Keep unprivileged processes from tracing this worker while it handles untrusted input.
-        set_dumpable(false)
-            .map_err(|e| WorkerOutcome::err(e, format!("prctl(PR_SET_DUMPABLE, 0) failed: {e}")))?;
+        set_dumpable(false).map_err(|e| WorkerOutcome::err(e, "failed to set up worker"))?;
 
         // 1. Apply bounded receive/send socket timeouts so a stalled client cannot hang us.
         set_socket_timeouts(cfd, self.io_timeout)
-            .map_err(|e| WorkerOutcome::err(e, format!("set socket timeouts failed: {e}")))?;
+            .map_err(|e| WorkerOutcome::err(e, "failed to set up worker"))?;
 
         // 2. Receive wire request + SCM_RIGHTS backing directory FDs.
         let (payload, recv_fds) = recv_with_fds(cfd, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2)
@@ -702,40 +727,33 @@ impl<B: LayerConfigBackend> MountWorker<B> {
 
         // The sysctl may have changed since startup. Check it only after receiving the request:
         // closing the socket with that data unread would reset the connection and lose the reply.
-        check_suid_dumpable_at(suid_dumpable_path)
-            .map_err(|e| WorkerOutcome::err(Errno::PERM, format!("refusing request: {e}")))?;
+        check_suid_dumpable_at(suid_dumpable_path).map_err(|e| suid_dumpable_refused(&e))?;
 
         // 3. Authenticate peer via SO_PEERCRED + SO_PEERPIDFD (race-free against PID reuse).
         let peer = authenticate_peer(cfd)?;
 
         let username = lookup_username_by_uid(peer.uid)
-            .map_err(|e| WorkerOutcome::err(e, format!("getpwuid_r({}) failed: {e}", peer.uid)))?;
-
-        let subuid_content = read_optional_subid_file(&self.subuid_path)?;
-        let subgid_content = read_optional_subid_file(&self.subgid_path)?;
+            .map_err(|e| WorkerOutcome::err(e, "username lookup failed"))?;
 
         // Per subuid(5) & subgid(5), BOTH files are keyed strictly by `HostUid(peer.uid)`.
+        let username = username.as_deref();
         let allowed_u =
-            parse_subid_ranges(peer.uid, username.as_deref(), peer.uid, &subuid_content).map_err(
-                |e| WorkerOutcome::err(Errno::PERM, format!("subuid policy error: {e}")),
-            )?;
+            read_allowed_ranges(&self.subuid_path, "subuid", peer.uid, username, peer.uid)?;
         let allowed_g =
-            parse_subid_ranges(peer.uid, username.as_deref(), peer.gid, &subgid_content).map_err(
-                |e| WorkerOutcome::err(Errno::PERM, format!("subgid policy error: {e}")),
-            )?;
+            read_allowed_ranges(&self.subgid_path, "subgid", peer.uid, username, peer.gid)?;
 
         let composed_u = compose_idmap(&peer.uid_map, req.uid_maps(), &allowed_u).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), format!("uid map composition: {e}"))
+            WorkerOutcome::err(compose_error_errno(&e), "uid map composition rejected")
         })?;
         let composed_g = compose_idmap(&peer.gid_map, req.gid_maps(), &allowed_g).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), format!("gid map composition: {e}"))
+            WorkerOutcome::err(compose_error_errno(&e), "gid map composition rejected")
         })?;
 
         let worker_puid = choose_worker_pause_id(&peer.uid_map, req.uid_maps()).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), format!("choose worker uid: {e}"))
+            WorkerOutcome::err(compose_error_errno(&e), "worker uid selection failed")
         })?;
         let worker_pgid = choose_worker_pause_id(&peer.gid_map, req.gid_maps()).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), format!("choose worker gid: {e}"))
+            WorkerOutcome::err(compose_error_errno(&e), "worker gid selection failed")
         })?;
 
         // 4. Validate every received layer FD, compute common_base, enforce allow-root + openat2.
@@ -751,16 +769,17 @@ impl<B: LayerConfigBackend> MountWorker<B> {
             &allowed_g,
             peer.mnt_ns_id,
             &KernelMountInspector,
-        )?;
+        )
+        .map_err(|_| backing_dir_rejected())?;
 
         // 5. Create throwaway mapping userns `U_map`.
         let umap_fd =
             create_mapping_userns(&composed_u.format_proc_map(), &composed_g.format_proc_map())
-                .map_err(|e| WorkerOutcome::err(e, format!("create mapping userns failed: {e}")))?;
+                .map_err(|e| WorkerOutcome::err(e, "failed to create mapping user namespace"))?;
 
         // 6. Clone & idmap detached mount tree directly from `base_fd` (zero path re-lookup).
         let idmap_tfd = open_tree(&base_fd, c"", BACKING_TREE_OPEN_FLAGS)
-            .map_err(|e| WorkerOutcome::err(e, format!("open_tree(base_fd) failed: {e}")))?;
+            .map_err(|e| WorkerOutcome::err(e, "failed to clone backing mount"))?;
 
         mount_setattr_idmap(
             &idmap_tfd,
@@ -769,9 +788,7 @@ impl<B: LayerConfigBackend> MountWorker<B> {
             BACKING_TREE_MOUNT_ATTRS,
             &umap_fd,
         )
-        .map_err(|e| {
-            WorkerOutcome::err(e, format!("mount_setattr(MOUNT_ATTR_IDMAP) failed: {e}"))
-        })?;
+        .map_err(|e| WorkerOutcome::err(e, "failed to idmap backing mount"))?;
 
         // Scrub ALL privileged and backing directory FDs BEFORE transitioning into `U1`.
         drop(umap_fd);
@@ -793,7 +810,7 @@ impl<B: LayerConfigBackend> MountWorker<B> {
                 &layers,
                 propagated_flags,
             )
-            .map_err(|e| WorkerOutcome::err(e.errno(), e.to_string()))?;
+            .map_err(|e| overlay_mount_failed(&e))?;
 
         Ok(ovl_mntfd)
     }
@@ -883,7 +900,7 @@ mod tests {
     use std::os::fd::{AsRawFd, RawFd};
     use std::process::Command;
 
-    use idmap_overlay_core::ids::{ContainerUid, PauseUid, PodmanMapExtent};
+    use idmap_overlay_core::ids::{ContainerUid, IdRange, PauseUid, PodmanMapExtent};
     use idmap_overlay_core::options::IdmapSpec;
     use idmap_overlay_core::proc_status::{NsBracketError, REQUIRED_PEER_CAPS};
     use idmap_overlay_core::proto::MAX_RESPONSE_WIRE_BYTES;
@@ -891,7 +908,6 @@ mod tests {
     use rustix::process::{getgid, getuid};
     use tempfile::TempDir;
 
-    use crate::backend::MountError;
     use crate::daemon::open_allow_roots;
     use crate::sys::mount::MountAttrFlags;
     use crate::sys::openat2::open_dir_opath;
@@ -1064,7 +1080,7 @@ mod tests {
         let reply = || reply_to_queued_request(tmp.path(), &path);
 
         for (content, want) in [
-            (None, "failed to read"),
+            (None, "failed to read fs.suid_dumpable"),
             (Some("1\n"), "fs.suid_dumpable is 1"),
             (Some("bad\n"), "fs.suid_dumpable is not a recognized mode"),
         ] {
@@ -1073,6 +1089,7 @@ mod tests {
             }
             let (errno, message) = reply();
             assert_eq!(errno, Errno::PERM.raw_os_error(), "got: {message}");
+            assert!(!message.contains('/'), "leaked a path: {message}");
             assert!(
                 message.starts_with(&format!("refusing request: {want}")),
                 "got: {message}"
@@ -1109,6 +1126,66 @@ mod tests {
                 Errno::PERM.raw_os_error(),
                 NsBracketError::SameUserNsAsDaemon.to_string()
             )
+        );
+    }
+
+    /// Splits an error reply into its errno and message.
+    fn error_parts(outcome: WorkerOutcome) -> (Errno, String) {
+        match outcome {
+            WorkerOutcome::Error { errno, message } => (errno, message),
+            WorkerOutcome::PeerClosed => panic!("unexpected outcome"),
+        }
+    }
+
+    #[test]
+    fn replies_keep_only_a_fixed_message_and_errno() {
+        assert_eq!(
+            error_parts(backing_dir_rejected()),
+            (Errno::PERM, "backing directory rejected".to_owned())
+        );
+
+        let mount_err = MountError::with_detail(
+            "fsconfig(CMD_CREATE)",
+            Errno::INVAL,
+            "overlayfs: failed to resolve '/home/alice/l1'",
+        );
+        assert_eq!(
+            error_parts(overlay_mount_failed(&mount_err)),
+            (Errno::INVAL, "overlay mount failed".to_owned())
+        );
+
+        let detailed = WorkerOutcome::err(Errno::PERM, "peer effective UID is 1001");
+        assert_eq!(
+            error_parts(detailed.with_message("fixed")),
+            (Errno::PERM, "fixed".to_owned())
+        );
+    }
+
+    #[test]
+    fn subid_errors_omit_file_path_and_line_number() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("subuid");
+        let read = |path: &Path, kind| {
+            read_allowed_ranges(path, kind, HostUid(1000), Some("alice"), HostUid(1000))
+        };
+
+        let primary_only =
+            AllowedRanges::from_ranges(vec![IdRange::single(HostUid(1000)).unwrap()]);
+        assert_eq!(read(&file, "subuid").unwrap(), primary_only);
+
+        fs::write(&file, "alice:100000:65536\n").unwrap();
+        assert!(read(&file, "subuid").unwrap().contains(HostUid(165_535)));
+
+        fs::write(&file, "bob:1:1\nalice:bad:1\n").unwrap();
+        assert_eq!(
+            error_parts(read(&file, "subuid").unwrap_err()),
+            (Errno::PERM, "subuid policy error".to_owned())
+        );
+
+        // Reading a directory fails.
+        assert_eq!(
+            error_parts(read(tmp.path(), "subgid").unwrap_err()),
+            (Errno::ISDIR, "failed to read subgid file".to_owned())
         );
     }
 
