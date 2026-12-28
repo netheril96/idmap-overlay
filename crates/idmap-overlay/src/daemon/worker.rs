@@ -114,6 +114,8 @@ struct AuthenticatedPeer {
     uid_map: UserNsMap<PauseUid, HostUid>,
     gid_map: UserNsMap<PauseGid, HostGid>,
     userns_fd: OwnedFd,
+    /// Effective capabilities held in the user namespace referenced by `userns_fd`.
+    cap_eff: u64,
 }
 
 /// The user and mount namespaces a peer was in at one point in time.
@@ -156,14 +158,13 @@ fn verify_peer_namespaces(
 }
 
 /// Checks from the content of `/proc/<pid>/status` that the peer still runs as `expected_uid` and
-/// holds the capabilities required to use the daemon.
-fn check_peer_status(status: &[u8], expected_uid: HostUid) -> Result<(), WorkerOutcome> {
+/// holds the capabilities required to use the daemon. Returns all its effective capabilities.
+fn check_peer_status(status: &[u8], expected_uid: HostUid) -> Result<u64, WorkerOutcome> {
     // The peer chooses its process name, which may not be UTF-8. The lines we use are ASCII.
     let status = parse_proc_status(&String::from_utf8_lossy(status))
         .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer status: {e}")))?;
     verify_peer_status(status, expected_uid)
-        .map_err(|e| WorkerOutcome::err(Errno::PERM, e.to_string()))?;
-    Ok(())
+        .map_err(|e| WorkerOutcome::err(Errno::PERM, e.to_string()))
 }
 
 /// Authenticates the peer of `cfd` via `SO_PEERCRED` and `SO_PEERPIDFD`, rejecting host root, peers
@@ -235,7 +236,7 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
     )
     .map_err(|e| WorkerOutcome::err(e, format!("open own userns failed: {e}")))?;
     verify_peer_namespaces(&namespaces, &namespaces_after, &self_userns)?;
-    check_peer_status(&status, cred.uid)?;
+    let cap_eff = check_peer_status(&status, cred.uid)?;
 
     let uid_map = parse_proc_idmap(&uid_map_text)
         .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer uid_map: {e}")))?;
@@ -248,6 +249,7 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         uid_map,
         gid_map,
         userns_fd: namespaces.user,
+        cap_eff,
     })
 }
 
@@ -515,6 +517,7 @@ impl<B: LayerConfigBackend> MountWorker<B> {
                 WorkerPauseCreds {
                     uid: worker_puid,
                     gid: worker_pgid,
+                    caps_mask: peer.cap_eff,
                 },
                 &validated_layers,
             )
@@ -890,27 +893,28 @@ mod tests {
             out
         };
         let check = |status: &[u8]| match check_peer_status(status, PEER) {
-            Ok(()) => None,
-            Err(WorkerOutcome::Error { errno, message }) => Some((errno, message)),
+            Ok(caps) => Ok(caps),
+            Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
             Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
         };
 
-        assert_eq!(check(&status(1000, REQUIRED_PEER_CAPS)), None);
-        assert_eq!(check(&status(1000, u64::MAX)), None);
+        for caps in [REQUIRED_PEER_CAPS, u64::MAX] {
+            assert_eq!(check(&status(1000, caps)), Ok(caps));
+        }
 
-        let (errno, message) = check(&status(1001, u64::MAX)).unwrap();
+        let (errno, message) = check(&status(1001, u64::MAX)).unwrap_err();
         assert_eq!(errno, Errno::PERM);
         assert_eq!(message, "peer effective UID is 1001, expected 1000");
 
         // Lacks only `CAP_SYS_ADMIN`.
-        let (errno, message) = check(&status(1000, !(1 << 21))).unwrap();
+        let (errno, message) = check(&status(1000, !(1 << 21))).unwrap_err();
         assert_eq!(errno, Errno::PERM);
         assert!(
             message.starts_with("peer lacks required capabilities"),
             "got: {message}"
         );
 
-        let (errno, message) = check(b"Name:\t\xff\nUid:\t1000\t1000\t1000\t1000\n").unwrap();
+        let (errno, message) = check(b"Name:\t\xff\nUid:\t1000\t1000\t1000\t1000\n").unwrap_err();
         assert_eq!(errno, Errno::INVAL);
         assert_eq!(
             message,

@@ -12,6 +12,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use idmap_overlay_core::path_policy::{RelPath, ValidatedRelativeLayers};
+use idmap_overlay_core::proc_status::effective_overlay_caps;
 use rustix::fs::CWD;
 use rustix::io::Errno;
 
@@ -82,6 +83,12 @@ fn resolve_layer_config_paths(layers: &ValidatedRelativeLayers) -> LayerConfigPa
     }
 }
 
+/// Returns the capabilities the worker keeps in `U1` when it creates the overlay, which overlayfs
+/// then uses (as `ofs->creator_cred`) for file operations on the layers.
+fn creator_cred_caps(worker_creds: WorkerPauseCreds) -> u64 {
+    effective_overlay_caps(worker_creds.caps_mask)
+}
+
 impl LayerConfigBackend for PrivMount612 {
     fn configure_and_mount(
         &self,
@@ -141,8 +148,9 @@ impl LayerConfigBackend for PrivMount612 {
         // Re-apply PR_SET_DUMPABLE=0 after setresuid() before regaining U1 effective caps.
         ns::set_dumpable(false)
             .map_err(|e| MountError::new("prctl(PR_SET_DUMPABLE, 0) post-setresuid", e))?;
-        ns::raise_effective_caps_to_permitted()
-            .map_err(|e| MountError::new("capset(effective = permitted)", e))?;
+        // Permanently drop the caps overlayfs does not need, and make the rest effective.
+        ns::set_caps_mask(creator_cred_caps(worker_creds))
+            .map_err(|e| MountError::new("capset(overlay caps)", e))?;
         // Clear SECURE_KEEP_CAPS before creating `ofs->creator_cred` via fsopen("overlay").
         ns::set_keep_capabilities(false)
             .map_err(|e| MountError::new("prctl(PR_SET_KEEPCAPS, 0)", e))?;
@@ -197,6 +205,7 @@ impl LayerConfigBackend for PrivMount612 {
 
 #[cfg(test)]
 mod tests {
+    use idmap_overlay_core::ids::{PauseGid, PauseUid};
     use idmap_overlay_core::options::NonEmptyVec;
 
     use super::*;
@@ -215,6 +224,26 @@ mod tests {
             assert_eq!(err.errno(), Errno::INVAL);
             assert_eq!(err.step(), "PrivMount612::new");
         }
+    }
+
+    #[test]
+    fn creator_cred_caps_keeps_setfcap_only_if_peer_has_it_and_never_setid_caps() {
+        // Bits from `<linux/capability.h>`.
+        const CAP_SETGID: u64 = 1 << 6;
+        const CAP_SETUID: u64 = 1 << 7;
+        const CAP_SETFCAP: u64 = 1 << 31;
+        let caps = |caps_mask| {
+            creator_cred_caps(WorkerPauseCreds {
+                uid: PauseUid(1),
+                gid: PauseGid(1),
+                caps_mask,
+            })
+        };
+
+        let from_full_peer = caps(u64::MAX);
+        assert_eq!(from_full_peer & CAP_SETFCAP, CAP_SETFCAP);
+        assert_eq!(from_full_peer & (CAP_SETUID | CAP_SETGID), 0);
+        assert_eq!(caps(!CAP_SETFCAP), from_full_peer & !CAP_SETFCAP);
     }
 
     #[test]

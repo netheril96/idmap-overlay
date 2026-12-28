@@ -20,6 +20,8 @@ pub mod priv_mount_612;
 pub struct WorkerPauseCreds {
     pub uid: PauseUid,
     pub gid: PauseGid,
+    /// Effective capabilities the peer holds in `U1`. The worker must not keep any others.
+    pub caps_mask: u64,
 }
 
 /// Structured error returned by a [`LayerConfigBackend`] implementation.
