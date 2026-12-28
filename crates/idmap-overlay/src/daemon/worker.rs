@@ -16,6 +16,7 @@ use idmap_overlay_core::path_policy::{
     relative_to_base,
 };
 use idmap_overlay_core::proc_map::{UserNsMap, parse_proc_idmap};
+use idmap_overlay_core::proc_status::verify_ns_bracket;
 use idmap_overlay_core::proto::{
     MAX_REQUEST_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
 };
@@ -27,7 +28,10 @@ use crate::backend::{LayerConfigBackend, WorkerPauseCreds};
 use crate::daemon::supervisor::WorkerHandler;
 use crate::daemon::{AllowRoot, SUID_DUMPABLE_PATH, check_suid_dumpable_at};
 use crate::sys::mount::{AtFlags, MountAttrIdmap, OpenTreeFlags, mount_setattr_idmap, open_tree};
-use crate::sys::ns::{create_mapping_userns, lookup_username_by_uid, set_dumpable};
+use crate::sys::ns::{
+    create_mapping_userns, lookup_username_by_uid, pidfd_get_mnt_ns, pidfd_get_user_ns,
+    set_dumpable,
+};
 use crate::sys::openat2::{is_unlinked_or_deleted, openat2_dir_beneath, readlink_proc_fd};
 use crate::sys::sock::{
     SockRecvError, peer_cred, peer_pidfd, pidfd_is_alive, recv_with_fds, send_with_fds,
@@ -112,10 +116,51 @@ struct AuthenticatedPeer {
     userns_fd: OwnedFd,
 }
 
-/// Authenticates the peer of `cfd` via `SO_PEERCRED` and `SO_PEERPIDFD`, rejecting host root.
+/// The user and mount namespaces a peer was in at one point in time.
+struct PeerNamespaces {
+    user: OwnedFd,
+    mnt: OwnedFd,
+}
+
+impl PeerNamespaces {
+    fn open(pidfd: &OwnedFd) -> Result<Self, WorkerOutcome> {
+        Ok(Self {
+            user: pidfd_get_user_ns(pidfd)
+                .map_err(|e| WorkerOutcome::err(e, format!("open peer userns failed: {e}")))?,
+            mnt: pidfd_get_mnt_ns(pidfd)
+                .map_err(|e| WorkerOutcome::err(e, format!("open peer mntns failed: {e}")))?,
+        })
+    }
+}
+
+/// Checks that the peer's namespaces are the same in `before` and `after`, and that its user
+/// namespace is not the daemon's own (`self_userns`).
+fn verify_peer_namespaces(
+    before: &PeerNamespaces,
+    after: &PeerNamespaces,
+    self_userns: &OwnedFd,
+) -> Result<(), WorkerOutcome> {
+    let identity = |fd: &OwnedFd| {
+        fstat(fd)
+            .map(|st| (st.st_dev, st.st_ino))
+            .map_err(|e| WorkerOutcome::err(e, format!("fstat on namespace failed: {e}")))
+    };
+    verify_ns_bracket(
+        identity(&before.user)?,
+        identity(&after.user)?,
+        identity(self_userns)?,
+        identity(&before.mnt)?,
+        identity(&after.mnt)?,
+    )
+    .map_err(|e| WorkerOutcome::err(Errno::PERM, e.to_string()))
+}
+
+/// Authenticates the peer of `cfd` via `SO_PEERCRED` and `SO_PEERPIDFD`, rejecting host root and
+/// peers in the daemon's own user namespace.
 ///
 /// The peer's `/proc/<pid>` state is read between two pidfd liveness checks, so a recycled PID
-/// can never be mistaken for the peer.
+/// can never be mistaken for the peer. It is also read between two openings of the peer's
+/// namespaces, so the ID maps are known to belong to the returned user namespace.
 fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> {
     let cred =
         peer_cred(cfd).map_err(|e| WorkerOutcome::err(e, format!("SO_PEERCRED failed: {e}")))?;
@@ -137,6 +182,9 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         ));
     }
 
+    // Kept open until verified below, so that a freed namespace cannot have its inode reused.
+    let namespaces = PeerNamespaces::open(&pidfd)?;
+
     let raw_pid = cred.pid.as_raw_nonzero().get();
     let uid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/uid_map")).map_err(|e| {
         WorkerOutcome::err(
@@ -150,14 +198,8 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
             format!("read peer /proc/{raw_pid}/gid_map failed: {e}"),
         )
     })?;
-    let userns_fd = openat(
-        CWD,
-        format!("/proc/{raw_pid}/ns/user"),
-        OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| WorkerOutcome::err(e, format!("open peer userns failed: {e}")))?;
 
+    let namespaces_after = PeerNamespaces::open(&pidfd)?;
     if !pidfd_is_alive(&pidfd)
         .map_err(|e| WorkerOutcome::err(e, format!("pidfd post-auth check failed: {e}")))?
     {
@@ -167,6 +209,15 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         ));
     }
     drop(pidfd);
+
+    let self_userns = openat(
+        CWD,
+        "/proc/self/ns/user",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| WorkerOutcome::err(e, format!("open own userns failed: {e}")))?;
+    verify_peer_namespaces(&namespaces, &namespaces_after, &self_userns)?;
 
     let uid_map = parse_proc_idmap(&uid_map_text)
         .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer uid_map: {e}")))?;
@@ -178,7 +229,7 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         gid: cred.gid,
         uid_map,
         gid_map,
-        userns_fd,
+        userns_fd: namespaces.user,
     })
 }
 
@@ -538,6 +589,7 @@ mod tests {
 
     use idmap_overlay_core::ids::{ContainerUid, PauseUid, PodmanMapExtent};
     use idmap_overlay_core::options::IdmapSpec;
+    use idmap_overlay_core::proc_status::NsBracketError;
     use idmap_overlay_core::proto::MAX_RESPONSE_WIRE_BYTES;
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use rustix::process::{getgid, getuid};
@@ -669,6 +721,35 @@ mod tests {
         assert_eq!(worker3.handle_connection(server3), 0);
     }
 
+    /// Returns the worker's error reply to a complete request for the backing directory `layer`,
+    /// queued before the worker starts. Call only in an isolated process.
+    fn reply_to_queued_request(layer: &Path, suid_dumpable_path: &Path) -> (i32, String) {
+        let (client, server) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let layer_fd = open_dir_opath(layer).unwrap();
+        send_with_fds(&client, &read_only_request(1).encode(), &[layer_fd.as_fd()]).unwrap();
+        assert_eq!(
+            dummy_worker().handle_connection_with_suid_dumpable(server, suid_dumpable_path),
+            1
+        );
+        let (resp, fds) = recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap();
+        assert!(fds.is_empty());
+        // An unread request would have caused `ECONNRESET` instead.
+        assert_eq!(
+            recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap_err(),
+            SockRecvError::PeerClosed
+        );
+        match MountResponseWire::decode(&resp).unwrap() {
+            MountResponseWire::Err { errno, message } => (errno, message),
+            MountResponseWire::Ok => panic!("expected an error reply"),
+        }
+    }
+
     #[test]
     fn worker_refuses_queued_request_when_suid_dumpable_is_not_known_safe() {
         run_isolated("worker_refuses_unsafe_suid_dumpable_helper");
@@ -683,33 +764,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("suid_dumpable");
-        let layer_fd = open_dir_opath(tmp.path()).unwrap();
-        // Returns the worker's reply to a complete request that was queued before it started.
-        let reply = || {
-            let (client, server) = socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .unwrap();
-            send_with_fds(&client, &read_only_request(1).encode(), &[layer_fd.as_fd()]).unwrap();
-            assert_eq!(
-                dummy_worker().handle_connection_with_suid_dumpable(server, &path),
-                1
-            );
-            let (resp, fds) = recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap();
-            assert!(fds.is_empty());
-            // An unread request would have caused `ECONNRESET` instead.
-            assert_eq!(
-                recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap_err(),
-                SockRecvError::PeerClosed
-            );
-            match MountResponseWire::decode(&resp).unwrap() {
-                MountResponseWire::Err { errno, message } => (errno, message),
-                MountResponseWire::Ok => panic!("expected an error reply"),
-            }
-        };
+        let reply = || reply_to_queued_request(tmp.path(), &path);
 
         for (content, want) in [
             (None, "failed to read"),
@@ -732,6 +787,75 @@ mod tests {
             fs::write(&path, content).unwrap();
             let (_, message) = reply();
             assert!(!message.starts_with("refusing request"), "got: {message}");
+        }
+    }
+
+    #[test]
+    fn worker_rejects_peer_in_its_own_user_namespace() {
+        run_isolated("worker_rejects_same_userns_helper");
+    }
+
+    #[test]
+    #[ignore = "invoked as isolated subprocess by worker_rejects_peer_in_its_own_user_namespace"]
+    fn worker_rejects_same_userns_helper() {
+        // UID 0 is rejected before the namespace check.
+        if !in_isolated_process() || getuid().is_root() {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("suid_dumpable");
+        fs::write(&path, "2\n").unwrap();
+        assert_eq!(
+            reply_to_queued_request(tmp.path(), &path),
+            (
+                Errno::PERM.raw_os_error(),
+                NsBracketError::SameUserNsAsDaemon.to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn verify_peer_namespaces_compares_each_namespace_with_its_own_counterpart() {
+        // Only file identities are compared, so directories stand in for namespace files.
+        let tmp = TempDir::new().unwrap();
+        let ns = |name: &str| {
+            let path = tmp.path().join(name);
+            fs::create_dir_all(&path).unwrap();
+            open_dir_opath(&path).unwrap()
+        };
+        let peer = |user: &str, mnt: &str| PeerNamespaces {
+            user: ns(user),
+            mnt: ns(mnt),
+        };
+        let before = peer("user", "mnt");
+
+        for (after, self_userns, want) in [
+            (peer("user", "mnt"), "daemon_user", None),
+            // Only the user namespaces are compared with the daemon's.
+            (peer("user", "mnt"), "mnt", None),
+            (
+                peer("other", "mnt"),
+                "daemon_user",
+                Some(NsBracketError::UserNsChanged),
+            ),
+            (
+                peer("user", "other"),
+                "daemon_user",
+                Some(NsBracketError::MountNsChanged),
+            ),
+            (
+                peer("user", "mnt"),
+                "user",
+                Some(NsBracketError::SameUserNsAsDaemon),
+            ),
+        ] {
+            let got = match verify_peer_namespaces(&before, &after, &ns(self_userns)) {
+                Ok(()) => None,
+                Err(WorkerOutcome::Error { errno, message }) => Some((errno, message)),
+                Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
+            };
+            assert_eq!(got, want.map(|e| (Errno::PERM, e.to_string())));
         }
     }
 
