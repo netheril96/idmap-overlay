@@ -26,9 +26,6 @@ use rustix::process::{Pid, Signal};
 /// FDs sent by an adversarial peer are received, owned, and closed immediately without leaking.
 pub const RECV_FD_SLOTS: usize = 253;
 
-/// Linux `<asm-generic/socket.h>` `SO_PEERPIDFD` socket option number.
-const SO_PEERPIDFD: libc::c_int = 77;
-
 const SIGNALFD_SIGINFO_SIZE: usize = size_of::<libc::signalfd_siginfo>();
 const _: () = assert!(offset_of!(libc::signalfd_siginfo, ssi_signo) == 0);
 
@@ -258,7 +255,7 @@ pub fn peer_pidfd(sock: impl AsFd) -> io::Result<OwnedFd> {
         libc::getsockopt(
             sock.as_fd().as_raw_fd(),
             libc::SOL_SOCKET,
-            SO_PEERPIDFD,
+            libc::SO_PEERPIDFD,
             (&raw mut raw_pidfd).cast::<libc::c_void>(),
             &raw mut len,
         )
