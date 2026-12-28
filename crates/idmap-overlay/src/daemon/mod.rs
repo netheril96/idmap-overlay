@@ -19,7 +19,9 @@ use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
-use crate::sys::openat2::{OverflowUidPolicy, open_dir_opath, validate_safe_dir_chain};
+use crate::sys::openat2::{
+    OverflowUidPolicy, open_dir_opath, readlink_proc_fd, validate_safe_dir_chain,
+};
 
 pub mod supervisor;
 pub mod worker;
@@ -362,15 +364,15 @@ pub enum StartupError {
 
 impl fmt::Display for StartupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `Debug` escapes control characters, which a rejected path may contain.
         match self {
             Self::MissingAllowRoot => {
                 write!(f, "at least one --allow-root directory is required")
             }
             Self::InvalidAllowRoot { path, reason } => {
-                write!(f, "invalid --allow-root '{}': {reason}", path.display())
+                write!(f, "invalid --allow-root {path:?}: {reason}")
             }
             Self::InvalidPrivMp { path, reason } => {
-                // `Debug` escapes control characters, which the path may contain.
                 write!(f, "invalid --priv-mp {path:?}: {reason}")
             }
             Self::UnreadableSuidDumpable { path, source } => {
@@ -383,42 +385,63 @@ impl fmt::Display for StartupError {
 
 impl Error for StartupError {}
 
+/// Checks a canonical `--allow-root` or `--priv-mp` path, returning why it is not acceptable.
+///
+/// It must not be `/`, and must be accepted by [`parse_clean_abs_components`].
+fn check_canonical_path(canon: &Path) -> Result<(), String> {
+    if canon == Path::new("/") {
+        return Err("must not be the root directory".to_owned());
+    }
+    parse_clean_abs_components(canon)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Checks that a directory opened by its canonical path `canon` is still at that path, given the
+/// `resolved` path of its descriptor.
+///
+/// They differ if a component of `canon` was replaced, for example by a symlink, before the open.
+fn check_opened_path(resolved: &Path, canon: &Path) -> Result<(), String> {
+    if resolved == canon {
+        Ok(())
+    } else {
+        Err(format!("path changed while opening it: now {resolved:?}"))
+    }
+}
+
 /// Canonicalizes each configured `--allow-root`, verifies it is a live directory, deduplicates
 /// identical canonical paths, and opens an `O_PATH | O_DIRECTORY | O_CLOEXEC` anchor FD for each.
+///
+/// The canonical path must not be `/`, and must be accepted by [`parse_clean_abs_components`].
 pub fn open_allow_roots(raw_roots: &[PathBuf]) -> Result<Vec<AllowRoot>, StartupError> {
     if raw_roots.is_empty() {
         return Err(StartupError::MissingAllowRoot);
     }
+    let invalid = |path: &Path, reason: String| StartupError::InvalidAllowRoot {
+        path: path.to_path_buf(),
+        reason,
+    };
 
     let mut opened: Vec<AllowRoot> = Vec::with_capacity(raw_roots.len());
     for raw in raw_roots {
-        let canon = fs::canonicalize(raw).map_err(|e| StartupError::InvalidAllowRoot {
-            path: raw.clone(),
-            reason: format!("canonicalize failed: {e}"),
-        })?;
+        let canon =
+            fs::canonicalize(raw).map_err(|e| invalid(raw, format!("canonicalize failed: {e}")))?;
+        check_canonical_path(&canon).map_err(|reason| invalid(&canon, reason))?;
         if opened.iter().any(|existing| existing.path == canon) {
             continue;
         }
-        let fd = open_dir_opath(&canon).map_err(|e| StartupError::InvalidAllowRoot {
-            path: canon.clone(),
-            reason: format!("open O_PATH|O_DIRECTORY failed: {e}"),
-        })?;
-        let st = fstat(&fd).map_err(|e| StartupError::InvalidAllowRoot {
-            path: canon.clone(),
-            reason: format!("fstat failed: {e}"),
-        })?;
+        let fd = open_dir_opath(&canon)
+            .map_err(|e| invalid(&canon, format!("open O_PATH|O_DIRECTORY failed: {e}")))?;
+        let st = fstat(&fd).map_err(|e| invalid(&canon, format!("fstat failed: {e}")))?;
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-            return Err(StartupError::InvalidAllowRoot {
-                path: canon,
-                reason: "not a directory".to_owned(),
-            });
+            return Err(invalid(&canon, "not a directory".to_owned()));
         }
         if st.st_nlink == 0 {
-            return Err(StartupError::InvalidAllowRoot {
-                path: canon,
-                reason: "directory is unlinked".to_owned(),
-            });
+            return Err(invalid(&canon, "directory is unlinked".to_owned()));
         }
+        let resolved = readlink_proc_fd(&fd)
+            .map_err(|e| invalid(&canon, format!("readlink of opened directory failed: {e}")))?;
+        check_opened_path(&resolved, &canon).map_err(|reason| invalid(&canon, reason))?;
         opened.push(AllowRoot { path: canon, fd });
     }
 
@@ -463,10 +486,7 @@ pub fn validate_and_canonicalize_priv_mp(priv_mp: &Path) -> Result<ValidatedPriv
         };
         invalid(priv_mp, reason)
     })?;
-    if canon == Path::new("/") {
-        return Err(invalid(&canon, "must not be the root directory".to_owned()));
-    }
-    parse_clean_abs_components(&canon).map_err(|e| invalid(&canon, e.to_string()))?;
+    check_canonical_path(&canon).map_err(|reason| invalid(&canon, reason))?;
 
     for dir in canon.ancestors() {
         let meta = fs::metadata(dir).map_err(|e| invalid(dir, format!("stat failed: {e}")))?;
@@ -779,12 +799,23 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// Validates `path`, which must be rejected, and returns the reason.
-    fn priv_mp_rejection(path: &Path) -> String {
-        match validate_and_canonicalize_priv_mp(path) {
-            Err(StartupError::InvalidPrivMp { reason, .. }) => reason,
-            other => panic!("expected InvalidPrivMp for {path:?}, got {other:?}"),
+    /// Returns why `err` rejected a startup path.
+    fn rejection_reason(err: StartupError) -> String {
+        match err {
+            StartupError::InvalidPrivMp { reason, .. }
+            | StartupError::InvalidAllowRoot { reason, .. } => reason,
+            other => panic!("expected a rejected path, got {other:?}"),
         }
+    }
+
+    /// Validates `path` as `--priv-mp`, which must fail, and returns the reason.
+    fn priv_mp_rejection(path: &Path) -> String {
+        rejection_reason(validate_and_canonicalize_priv_mp(path).unwrap_err())
+    }
+
+    /// Opens `path` as `--allow-root`, which must fail, and returns the error.
+    fn allow_root_error(path: &Path) -> StartupError {
+        open_allow_roots(&[path.to_path_buf()]).err().unwrap()
     }
 
     #[test]
@@ -826,31 +857,71 @@ mod tests {
     }
 
     #[test]
-    fn priv_mp_rejects_forbidden_characters_without_printing_them_raw() {
+    fn allow_root_rejects_root_directory() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("link");
+        symlink("/", &link).unwrap();
+        for path in [Path::new("/"), &link] {
+            assert_eq!(
+                allow_root_error(path).to_string(),
+                "invalid --allow-root \"/\": must not be the root directory"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_paths_reject_forbidden_characters_without_printing_them_raw() {
         let tmp = TempDir::new().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let base = fs::canonicalize(tmp.path()).unwrap();
-        for ch in ['\\', ',', ':', '\n', '\x7f'] {
-            let mp = base.join(format!("a{ch}b"));
-            make_dir(&mp, 0o755);
-            let path = mp.to_str().unwrap().to_owned();
-            let want = match ch {
-                '\\' => PathPolicyError::Backslash(path),
-                _ => PathPolicyError::ForbiddenChar { path, ch },
-            };
-            assert_eq!(priv_mp_rejection(&mp), want.to_string());
-            let message = validate_and_canonicalize_priv_mp(&mp)
-                .unwrap_err()
-                .to_string();
-            assert!(!message.contains(|c: char| c.is_control()), "{message:?}");
-        }
 
-        let not_utf8 = base.join(OsStr::from_bytes(b"a\xffb"));
-        make_dir(&not_utf8, 0o755);
-        assert_eq!(
-            priv_mp_rejection(&not_utf8),
-            PathPolicyError::InvalidUtf8.to_string()
-        );
+        for name in [
+            &b"a\\b"[..],
+            b"a,b",
+            b"a:b",
+            b"a\nb",
+            b"a\x7fb",
+            b"a\xffb", // Not UTF-8.
+        ] {
+            let dir = base.join(OsStr::from_bytes(name));
+            make_dir(&dir, 0o755);
+            let want = match dir.to_str().map(str::to_owned) {
+                None => PathPolicyError::InvalidUtf8,
+                Some(path) if name[1] == b'\\' => PathPolicyError::Backslash(path),
+                Some(path) => PathPolicyError::ForbiddenChar {
+                    path,
+                    ch: char::from(name[1]),
+                },
+            };
+            for (flag, err) in [
+                (
+                    "--priv-mp",
+                    validate_and_canonicalize_priv_mp(&dir).unwrap_err(),
+                ),
+                ("--allow-root", allow_root_error(&dir)),
+            ] {
+                let message = err.to_string();
+                assert!(
+                    message.starts_with(&format!("invalid {flag} \"")),
+                    "{message:?}"
+                );
+                assert!(!message.contains(|c: char| c.is_control()), "{message:?}");
+                assert_eq!(rejection_reason(err), want.to_string(), "{flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_opened_path_requires_the_exact_canonical_path() {
+        let canon = Path::new("/srv/store");
+        assert_eq!(check_opened_path(canon, canon), Ok(()));
+        for resolved in ["/srv/store2", "/srv", "/srv/store/sub", "/srv/a\nb"] {
+            let reason = check_opened_path(Path::new(resolved), canon).unwrap_err();
+            assert_eq!(
+                reason,
+                format!("path changed while opening it: now {resolved:?}")
+            );
+        }
     }
 
     #[test]

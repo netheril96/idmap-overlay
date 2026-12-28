@@ -74,7 +74,7 @@ For each axis (UID and GID independently):
 - **$g: \text{Container} \to \text{Pause}$** — parsed from Podman's `uidmapping=` / `gidmapping=` option.
   - If an axis is omitted while the other is present (single-axis idmap), `compose_idmap` handles `req_maps.is_empty()` by composing the identity map over the domain of $f_P$.
 - **$A \subseteq \text{Host} \setminus \{0\}$** — the host IDs authorized for this peer:
-  - Always includes the peer's own `(cred.uid, cred.gid)` (provided `cred.uid != 0`), plus all ranges from `/etc/subuid` and `/etc/subgid` matching `cred.uid` (by numeric UID or `getpwuid_r(cred.uid)` username).
+  - Always includes the peer's own `(cred.uid, cred.gid)` (provided `cred.uid != 0`), plus all ranges from `/etc/subuid` and `/etc/subgid` matching `cred.uid` (by numeric UID, or by the username that `getpwuid_r(cred.uid)` returns in an isolated unprivileged helper process).
     - A numeric key must be the canonical decimal UID (`1001`, not `01001`).
     - A username that is empty, all digits, `root`, or contains `:` is ignored, leaving only the numeric key.
   - These files are used by default only if `/etc/nsswitch.conf` selects them (`nsswitch_allows_subid_files`). Otherwise every request is rejected with `EPERM`, since the files may be stale:
@@ -140,7 +140,8 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
    - Read `/proc/<pid>/{uid_map,gid_map,status}` between two `pidfd_is_alive(&pidfd)` checks to eliminate PID-reuse races, and between two openings of the peer's user and mount namespaces (`PIDFD_GET_USER_NAMESPACE`, `PIDFD_GET_MNT_NAMESPACE`). Both openings must give the same namespaces (`st_dev`, `st_ino`), so the maps and capabilities belong to the returned `peer_uns_fd`.
    - Reject a peer in the daemon's own user namespace (`/proc/self/ns/user`), whose effective UID is no longer `cred.uid`, or whose `CapEff` lacks any of `REQUIRED_PEER_CAPS` (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SETGID`, `CAP_SETUID`, `CAP_SYS_ADMIN`). `NoNewPrivs` is allowed, since rootless Podman can run with it.
    - Get the unique ID of the peer's mount namespace (`NS_GET_MNTNS_ID`) for the mount checks below.
-   - Check `/etc/nsswitch.conf` unless both `--subuid` and `--subgid` were given, then parse `/etc/subuid` and `/etc/subgid` (keyed by `cred.uid` + optional `getpwuid_r(cred.uid)` username), compose `U_map` UID & GID maps, and compute `WorkerPauseCreds { uid, gid, caps_mask }`, where `caps_mask` is the peer's `CapEff`.
+   - Look up the username of `cred.uid` with `lookup_username_by_uid_isolated`. `getpwuid_r` can run code of third-party NSS modules, so it runs in a short-lived child that has the peer's UID and GID, no supplementary groups or capabilities, `no_new_privs`, and no inherited FDs except its reply pipe.
+   - Check `/etc/nsswitch.conf` unless both `--subuid` and `--subgid` were given, then parse `/etc/subuid` and `/etc/subgid` (keyed by `cred.uid` and, if found, the username), compose `U_map` UID & GID maps, and compute `WorkerPauseCreds { uid, gid, caps_mask }`, where `caps_mask` is the peer's `CapEff`.
 4. Validate every received layer FD:
    - Before any other access, look up the mount of **every** FD in the peer's mount namespace (`statx(STATX_MNT_ID_UNIQUE)` + `statmount`), and require `ext4`, `xfs`, `btrfs`, `tmpfs`, or `zfs`. This does not contact a FUSE server. `upperdir` and `workdir` must be on the same mount, and it must not be read-only.
    - `fstat(fd)`: must be `S_ISDIR`, `st_nlink > 0`, same `st_dev` across all layer FDs, and `(st_uid, st_gid) ∈ allowed`.
@@ -165,7 +166,9 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
 
 1. **`unshare(CLONE_NEWNS)` + `mount("/", MS_REC | MS_PRIVATE)`**:
    - Isolates the worker's mount table from host `shared` mount propagation (e.g., `shared:157` under systemd) so attaching `idmap_tfd` onto `--priv-mp` is invisible to the rest of the system.
-2. **`move_mount(&idmap_tfd, "", AT_FDCWD, priv_mp, MOVE_MOUNT_F_EMPTY_PATH)` + drop `idmap_tfd`**:
+2. **Open and verify `priv_mp`, then `move_mount(&idmap_tfd, "", &mp_fd, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)` + drop `idmap_tfd` and `mp_fd`**:
+   - `mp_fd` is opened relative to `/` with `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`), and its `(st_dev, st_ino)` must match the directory validated at startup. Otherwise the request fails with `EPERM`.
+   - It must be opened after `unshare(CLONE_NEWNS)`, because `move_mount` rejects a target in another mount namespace.
    - Required on Linux 6.12 because `overlayfs` does not yet support `FSCONFIG_SET_FD` (calling `FSCONFIG_SET_FD` on `lowerdir+` / `upperdir` / `workdir` returns `EINVAL`; `FSCONFIG_SET_STRING` requires paths reachable in the mount table).
 3. **`chdir(priv_mp)` + `pivot_root(".", ".")` + `umount2(".", MNT_DETACH)` + `chdir("/")`**:
    - Makes the idmapped tree the worker's root and detaches the host root, so layer paths cannot resolve outside it.
@@ -186,8 +189,29 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
    - `fsconfig_set_string("lowerdir+", "/" + rel)` for each lowerdir (plus `"upperdir"`, `"workdir"`, optional `"volatile"` for `ReadWrite`).
    - `fsconfig_set_flag("userxattr")` — **mandatory** because `trusted.overlay.*` xattrs require `init_user_ns` `CAP_SYS_ADMIN`; `userxattr` uses `user.overlay.*` xattrs, which work unprivileged inside `U1`.
    - `fsconfig_create()` — creates the `overlayfs` superblock with `sb->s_user_ns == U1` and `ofs->creator_cred` at `(worker_uid, worker_gid)` in `U1`. (If mounted in `init_user_ns`, `overlayfs` cannot reconcile `init_user_ns` `ofs->creator_cred` with `U1` callers or silently falls back to `EROFS`.)
-   - `fsmount(FSMOUNT_CLOEXEC, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV [| MOUNT_ATTR_RDONLY])` -> produces a detached mount FD (`ovl_mntfd`) with `mnt_ns == NULL` (`seq_origin == 0`), which Linux allows the peer in `U1` to attach into `U1`'s mount namespace (`M1`) via `move_mount(ovl_mntfd, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH)`!
+   - `fsmount(FSMOUNT_CLOEXEC, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV [| MOUNT_ATTR_RDONLY] [| MOUNT_ATTR_NOEXEC] [| MOUNT_ATTR_NOSYMFOLLOW])` -> produces a detached mount FD (`ovl_mntfd`) with `mnt_ns == NULL` (`seq_origin == 0`), which Linux allows the peer in `U1` to attach into `U1`'s mount namespace (`M1`) via `move_mount(ovl_mntfd, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH)`!
+     - `NOEXEC` and `NOSYMFOLLOW` are each set if any layer's mount in the peer's mount namespace has the flag. On `noexec` storage, binaries in the image therefore cannot be executed by default.
+     - This preserves the default flags but does not enforce them. The overlay mount is created inside `U1` without `MNT_LOCK_*` flags, so a peer with `CAP_SYS_ADMIN` in `U1` can clear both with `mount -o remount,bind,exec,symfollow`.
 6. Send `MountResponseWire::Ok` + `[ovl_mntfd]` over `cfd` and `_exit(0)` (kernel tears down the ephemeral private mount namespaces and unmounts `priv_mp` automatically when the worker exits).
+
+### Rejected Requests
+
+If a step before the final reply fails, in either phase, the worker replies with `MountResponseWire::Err` and writes one line to stderr (the journal under systemd):
+
+```text
+idmap-overlayd: request rejected: peer_uid=<uid> errno=<errno> stage=<stage> detail="<detail>"
+```
+
+- `detail` can be more specific than the reply, which must not tell the peer about files it has no access to.
+- `detail` may contain text chosen by the peer, so it is escaped (`escape_default`). The line is always printable ASCII and is cut at 512 bytes.
+- `peer_uid` is `unknown` if `SO_PEERCRED` could not be read.
+
+In these cases there is no `Err` reply and no such line:
+
+- The peer disconnects without sending a request.
+- The final `MountResponseWire::Ok` reply cannot be encoded or sent, for example because the client has already exited.
+- A signal kills the worker while it handles the request, such as `SIGKILL` from the supervisor's watchdog.
+- The worker panics. It exits with code `127`, and only Rust's own panic message goes to stderr.
 
 ---
 
@@ -269,8 +293,11 @@ Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteout
 
 - **XFS `grpid` (BSD group inheritance)**: Some XFS mounts use the `grpid` mount option, causing newly created files in a directory to inherit the directory's GID rather than the process's `fsgid`. Inside container `/tmp` (`0777`, `root:root`) this can affect new files' GIDs identically to stock kernel `overlayfs`; `scripts/root_smoke_test.sh` logs backing filesystem mount options so operators are aware.
 - **`shared` mount propagation**: Systemd sets `/` to `MS_SHARED` by default. `PrivMount612` explicitly executes `unshare(CLONE_NEWNS)` + `mount("/", MS_REC | MS_PRIVATE)` before touching `--priv-mp`, preventing any propagation of temporary idmapped mounts into the host namespace.
-- **`--priv-mp` traversal permissions**: Because the worker traverses `--priv-mp` *after* dropping irreversibly into `U1` under `(worker_uid, worker_gid)`, `--priv-mp` and every ancestor directory up to `/` must carry `0111` (e.g. `0755`). `idmap-overlayd` validates the entire ancestor chain at startup and fails fast with exit code `2` if any component lacks `0111`.
+- **`--priv-mp` permissions**: `idmap-overlayd` validates `--priv-mp` and every ancestor directory up to `/` at startup, and exits with code `2` if a check fails:
+  - `--priv-mp` must be owned by the daemon's user and not be writable by group or others. Each ancestor must be owned by that user or root, and may be writable by group or others only if it is owned by root and sticky.
+  - All of them must carry `0111` (e.g. `0755`). This is a conservative check: workers enter `--priv-mp` and call `pivot_root` before `setns(CLONE_NEWUSER)`, so they do not depend on these bits.
+- **Do not replace `--priv-mp` while the daemon runs**: if the directory is recreated, or something is mounted over it, every request fails with `EPERM` until `idmap-overlayd` is restarted, because workers accept only the inode validated at startup.
 - **Systemd `RestrictSUIDSGID=yes` incompatibility**: Do not enable `RestrictSUIDSGID=yes` in `idmap-overlayd.service` — systemd's seccomp filter unconditionally blocks `openat2(2)` with `ENOSYS` (seccomp cannot dereference `struct open_how *`), breaking `RESOLVE_BENEATH` containment.
 - **Scope boundary — no `-v ...:idmap` bind mounts**: `idmap-overlay` only integrates at `containers/storage`'s `mount_program` seam (the container's `overlayfs` rootfs). Idmapped bind-mount volumes (`-v /host:/ctr:idmap`) are executed directly by the OCI runtime (`crun`), which hits the same unprivileged `MOUNT_ATTR_IDMAP` `EPERM` gate on host filesystems without a helper hook.
 - **Podman `--userns=auto` / mappings excluding pause UID `0`**: While `A_setns` + `PR_SET_KEEPCAPS` mounts `--userns=auto` mappings cleanly RW at the kernel/daemon level (verified in `tests/namespace_e2e.rs`), Podman's `libpod` (`makePlatformMtabLink` and rootfs setup) creates `/etc` and `/etc/mtab` from the pause userns (`U1`, host UID) *before* calling `fchownat` to container root (`g(0)`). Because `MOUNT_ATTR_IDMAP` is strictly bijective and pause UID `0` is absent from `U_map`'s codomain, kernel VFS rejects those pre-`fchownat` creates with `EOVERFLOW`. `--userns=keep-id`, `--userns=keep-id:uid=X,gid=Y`, and default rootless mode are unaffected.
-- **Fail-closed policy restrictions**: Storage outside `--allow-root`, root-owned or cross-device `additionalimagestores`, unsupported overlay mount options (`metacopy=on`, `xattr_permissions=2` / `force_mask`, `use_composefs`, SELinux `context=`), `> 128` lower layers, `> 340` map extents, and `,`/`:` inside `graphroot` paths are all rejected fail-closed. `idmap-overlay-client` explains what is wrong with a command line or mount option. `idmap-overlayd` answers every rejected backing directory with the same `EPERM` and "backing directory rejected", whatever the reason, so that a caller cannot use it to learn about files and mounts it has no access to.
+- **Fail-closed policy restrictions**: Storage outside `--allow-root`, root-owned or cross-device `additionalimagestores`, unsupported overlay mount options (`metacopy=on`, `xattr_permissions=2` / `force_mask`, `use_composefs`, SELinux `context=`), `> 128` lower layers, `> 340` map extents, and `\`, `,`, `:`, or ASCII control characters in `graphroot` paths are all rejected fail-closed. `--allow-root` and `--priv-mp` are subject to the same character rules and must not be `/`. `idmap-overlay-client` explains what is wrong with a command line or mount option. `idmap-overlayd` answers every rejected backing directory with the same `EPERM` and "backing directory rejected", whatever the reason, so that a caller cannot use it to learn about files and mounts it has no access to.
