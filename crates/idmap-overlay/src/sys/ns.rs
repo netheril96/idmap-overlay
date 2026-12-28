@@ -514,14 +514,6 @@ pub fn set_dumpable(dumpable: bool) -> io::Result<()> {
     set_dumpable_behavior(behavior)
 }
 
-/// Copies the calling thread's `permitted` capability set into its `effective` capability set
-/// via `capget`/`capset` (`_LINUX_CAPABILITY_VERSION_3`).
-pub fn raise_effective_caps_to_permitted() -> io::Result<()> {
-    let mut caps = capabilities(None)?;
-    caps.effective = caps.permitted;
-    set_capabilities(None, caps)
-}
-
 /// Reduces the calling thread's `permitted` capabilities to those also in `mask`, makes all of them
 /// `effective`, and clears `inheritable` (which also empties the ambient set).
 ///
