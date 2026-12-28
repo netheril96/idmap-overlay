@@ -65,7 +65,7 @@ In theory, opening layer FDs directly from the detached `idmap_tfd` via `openat2
 1. Add a safe `fsconfig_set_fd(fsfd: impl AsFd, key: &str, fd: impl AsFd)` wrapper in `crates/idmap-overlay/src/sys/mount.rs` (backing onto `rustix::mount::fsconfig_set_fd`).
 2. Add `crates/idmap-overlay/src/backend/fd_613.rs` (`#![forbid(unsafe_code)]`) implementing `LayerConfigBackend`.
 3. Add a startup feature probe (create a throwaway `fsopen("overlay")` + test `fsconfig_set_fd` on an empty `O_TMPFILE`/temp dir or inspect `EINVAL` vs `EBADF`) and an optional `--backend=auto|priv-mount-612|fd-613` flag in `DaemonConfig` (`crates/idmap-overlay/src/daemon/mod.rs`).
-4. Run the full unprivileged 3-level test suite (`cargo test --workspace`) and host smoke test (`sudo ./scripts/root_smoke_test.sh <user>`) on Linux 6.13+ verifying all 13 `namespace_e2e` scenarios and `podman_contract` pass with `--backend=fd-613`.
+4. Run the full unprivileged 3-level test suite (`cargo test --workspace`) and host smoke test (`sudo ./scripts/root_smoke_test.sh <user>`) on Linux 6.13+ verifying all `namespace_e2e` scenarios and `podman_contract` pass with `--backend=fd-613`.
 
 ---
 

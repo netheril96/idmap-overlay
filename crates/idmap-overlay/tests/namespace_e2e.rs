@@ -14,28 +14,36 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use idmap_overlay::client::ENV_SOCKET_PATH;
 use idmap_overlay::client::whiteout::{
     LEGACY_WHITEOUT_MARKER_XATTR, whiteout_marker_value_for_fd, whiteout_marker_xattr_for_inode,
 };
-use idmap_overlay::sys::mount::{UnmountFlags, make_mount_tree_private, unmount};
+use idmap_overlay::sys::mount::{UnmountFlags, fstatfs_magic, make_mount_tree_private, unmount};
 use idmap_overlay::sys::ns::{
-    exit_immediately, fork_process, lookup_username_by_uid, set_dumpable, set_resgid, set_resuid,
-    unshare_mount_ns, unshare_user_ns,
+    clear_all_caps, exit_immediately, fork_process, lookup_username_by_uid,
+    lookup_username_by_uid_isolated, set_dumpable, set_resgid, set_resuid, unshare_mount_ns,
+    unshare_user_ns,
 };
-use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, set_socket_timeouts};
+use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, send_with_fds, set_socket_timeouts};
 use idmap_overlay::sys::systemd::SD_LISTEN_FDS_START;
-use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
-use idmap_overlay_core::proto::MAX_RESPONSE_WIRE_BYTES;
+use idmap_overlay_core::ids::{
+    ContainerGid, ContainerUid, HostGid, HostUid, PauseGid, PauseUid, PodmanMapExtent,
+};
+use idmap_overlay_core::mount_policy::OVERLAYFS_SUPER_MAGIC;
+use idmap_overlay_core::options::IdmapSpec;
+use idmap_overlay_core::proto::{
+    MAX_RESPONSE_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
+};
 use idmap_overlay_core::subid::parse_subid_ranges;
 use rustix::fs::{
-    AtFlags, CWD, FileType, Gid, Mode, OFlags, Uid, chmod, chown, chownat, lgetxattr, lstat, openat,
+    AtFlags, CWD, FileType, Gid, Mode, OFlags, Uid, XattrFlags, chmod, chown, chownat, getxattr,
+    lgetxattr, lstat, openat, setxattr,
 };
 use rustix::io::{self, Errno, FdFlags, fcntl_getfd, fcntl_setfd};
-use rustix::mount::{MountFlags, mount};
+use rustix::mount::{MountFlags, mount, mount_bind, mount_remount};
 use rustix::net::{
     AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
 };
@@ -52,6 +60,19 @@ const ALLOW_ROOT: &str = "/mnt/allowed";
 const MAIN_SOCK: &str = "/mnt/run/idmap-overlayd.sock";
 const SYSTEMD_SOCK: &str = "/mnt/run/systemd-activated.sock";
 const WATCHDOG_SOCK: &str = "/mnt/run/watchdog.sock";
+const REGRESSION_SOCK: &str = "/mnt/run/regression.sock";
+/// Standard error of the daemon listening on [`REGRESSION_SOCK`].
+const REGRESSION_LOG: &str = "/mnt/run/regression.log";
+
+/// ID map of `U1` for the peer `1001:1001`.
+const U1_STD_MAP: &str = "0 1001 1\n1 165536 65534\n";
+/// Podman's `uidmapping` and `gidmapping` value for `--userns=keep-id` in such a `U1`.
+const KEEPID_OPT: &str = "0:1:1001:1001:0:1:1002:1002:64533";
+/// ID map of `U2` for `--userns=keep-id` in such a `U1`.
+const KEEPID_U2_MAP: &str = "0 1 1001\n1001 0 1\n1002 1002 64533\n";
+
+/// The daemon's reply to every rejected backing directory, whatever the reason.
+const DIR_REJECTED: &str = "backing directory rejected";
 
 struct HostSubidEnv {
     host_uid: u32,
@@ -310,6 +331,36 @@ fn assert_whiteout_chr00(label: &str, path: impl AsRef<Path>, exp_uid: u32, exp_
     );
 }
 
+/// Checks that `{layer}/diff` was normalized: the current marker is on `layer`, and `diff` has no
+/// legacy marker.
+fn assert_whiteout_marker(layer: &str) {
+    let diff = format!("{layer}/diff");
+    let diff_fd = openat(
+        CWD,
+        &diff,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let mut marker_buf = [0u8; 64];
+    let marker_len = lgetxattr(
+        layer,
+        whiteout_marker_xattr_for_inode(lstat(&diff).unwrap().st_ino),
+        &mut marker_buf,
+    )
+    .expect("parent of normalized lower layer should have marker xattr");
+    let marker = &marker_buf[..marker_len];
+    assert!(marker.starts_with(b"v2:"), "{marker:?}");
+    assert_eq!(
+        marker,
+        whiteout_marker_value_for_fd(diff_fd.as_fd()).unwrap()
+    );
+    assert_eq!(
+        lgetxattr(&diff, LEGACY_WHITEOUT_MARKER_XATTR, &mut marker_buf),
+        Err(Errno::NODATA)
+    );
+}
+
 fn setup_podman_like_overlay(root: &str, sub: &str, dir_uid: u32, dir_gid: u32) {
     let base = format!("{root}/{sub}");
     mkdir_owned(&base, 0o755, dir_uid, dir_gid);
@@ -442,14 +493,15 @@ struct U2Checks<'a> {
     do_copyup_1001: bool,
 }
 
-fn verify_in_u2(cfg: &U2Checks<'_>) {
+/// Runs `f` as root of a new user namespace `U2` with the given ID maps, in the directory `merged`.
+fn run_in_u2(merged: &str, u2_umap: &str, u2_gmap: &str, f: impl FnOnce()) {
     let mfd = openat(
         CWD,
-        cfg.merged,
+        merged,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .unwrap_or_else(|e| panic!("open '{}' in U1 failed: {e}", cfg.merged));
+    .unwrap_or_else(|e| panic!("open '{merged}' in U1 failed: {e}"));
 
     let (p2c_r, p2c_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
     let (c2p_r, c2p_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
@@ -469,6 +521,26 @@ fn verify_in_u2(cfg: &U2Checks<'_>) {
         set_resuid(PauseUid(0)).unwrap();
         fchdir(&mfd).unwrap();
 
+        f();
+
+        drop(mfd);
+        0
+    })
+    .unwrap();
+
+    let guard = ChildGuard::new(pid);
+    let (p2c_w, c2p_r) = parent_ends.unwrap();
+    read_byte(&c2p_r);
+    let raw_pid = guard.pid().as_raw_nonzero().get();
+    write_str(format!("/proc/{raw_pid}/uid_map"), u2_umap);
+    write_str(format!("/proc/{raw_pid}/gid_map"), u2_gmap);
+    write_byte(&p2c_w, b'G');
+    drop((p2c_w, c2p_r));
+    assert_eq!(guard.wait(), 0, "U2 verification failed for {merged}");
+}
+
+fn verify_in_u2(cfg: &U2Checks<'_>) {
+    run_in_u2(cfg.merged, cfg.u2_umap, cfg.u2_gmap, || {
         assert_lstat_uid_gid("U2 rootfile", "rootfile", 0, 0);
         assert_lstat_uid_gid("U2 u1000file", "u1000file", 1000, 1000);
         assert_lstat_uid_gid("U2 u1001file", "u1001file", 1001, 1001);
@@ -526,21 +598,7 @@ fn verify_in_u2(cfg: &U2Checks<'_>) {
 
             fs::remove_file("wdir/todel").unwrap();
         }
-
-        drop(mfd);
-        0
-    })
-    .unwrap();
-
-    let guard = ChildGuard::new(pid);
-    let (p2c_w, c2p_r) = parent_ends.unwrap();
-    read_byte(&c2p_r);
-    let raw_pid = guard.pid().as_raw_nonzero().get();
-    write_str(format!("/proc/{raw_pid}/uid_map"), cfg.u2_umap);
-    write_str(format!("/proc/{raw_pid}/gid_map"), cfg.u2_gmap);
-    write_byte(&p2c_w, b'G');
-    drop((p2c_w, c2p_r));
-    assert_eq!(guard.wait(), 0, "U2 verification failed for {}", cfg.merged);
+    });
 }
 
 /// Unmounts `merged` after `verify_in_u2`, tolerating only a short-lived `EBUSY`.
@@ -605,11 +663,16 @@ fn run_in_u1(u1_umap: &str, u1_gmap: &str, f: impl FnOnce()) {
 }
 
 fn spawn_daemon(args: &[&str]) -> DaemonGuard {
+    spawn_daemon_with_stderr(args, Stdio::inherit())
+}
+
+fn spawn_daemon_with_stderr(args: &[&str], stderr: Stdio) -> DaemonGuard {
     let parent_pid = getpid();
     let pid = fork_process(|| {
         arm_child_pdeathsig(parent_pid);
         let err = Command::new("/mnt/bin/idmap-overlayd")
             .args(args)
+            .stderr(stderr)
             .env_remove("LISTEN_PID")
             .env_remove("LISTEN_FDS")
             .exec();
@@ -855,9 +918,9 @@ fn run_all_u0_scenarios() {
     ]);
     wait_for_socket_ready(WATCHDOG_SOCK);
 
-    let u1_std_map = "0 1001 1\n1 165536 65534\n";
-    let keepid_opt = "0:1:1001:1001:0:1:1002:1002:64533";
-    let keepid_u2 = "0 1 1001\n1001 0 1\n1002 1002 64533\n";
+    let u1_std_map = U1_STD_MAP;
+    let keepid_opt = KEEPID_OPT;
+    let keepid_u2 = KEEPID_U2_MAP;
 
     // Primary U1 client session (uid=1001, gid=1001) running Scenarios 1..7 and 9..11.
     run_in_u1(u1_std_map, u1_std_map, || {
@@ -1148,8 +1211,6 @@ fn run_all_u0_scenarios() {
         .unwrap();
 
         // Scenario 9: Security & fail-closed negative E2E tests against live daemon.
-        // Every rejected backing directory must get the same reply, whatever the reason.
-        const DIR_REJECTED: &str = "backing directory rejected";
         let neg_cases = [
             (
                 "forged out-of-range mapping",
@@ -1547,31 +1608,9 @@ fn run_all_u0_scenarios() {
         "aufs_wh lower2 disk opaqdir",
         format!("{ALLOW_ROOT}/t_aufs_wh/layer2/diff/opaqdir"),
     );
-    let lower2 = format!("{ALLOW_ROOT}/t_aufs_wh/layer2/diff");
-    let lower2_fd = openat(
-        CWD,
-        &lower2,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .unwrap();
-    let mut marker_buf = [0u8; 64];
-    let marker_len = lgetxattr(
-        format!("{ALLOW_ROOT}/t_aufs_wh/layer2"),
-        whiteout_marker_xattr_for_inode(lstat(&lower2).unwrap().st_ino),
-        &mut marker_buf,
-    )
-    .expect("parent of normalized lower2 should have marker xattr");
-    let marker = &marker_buf[..marker_len];
-    assert!(marker.starts_with(b"v2:"), "{marker:?}");
-    assert_eq!(
-        marker,
-        whiteout_marker_value_for_fd(lower2_fd.as_fd()).unwrap()
-    );
-    assert_eq!(
-        lgetxattr(&lower2, LEGACY_WHITEOUT_MARKER_XATTR, &mut marker_buf),
-        Err(Errno::NODATA)
-    );
+    assert_whiteout_marker(&format!("{ALLOW_ROOT}/t_aufs_wh/layer2"));
+
+    run_security_regressions();
 
     // Stop all 3 daemons cleanly and verify socket unlink semantics.
     main_daemon.stop();
@@ -1591,6 +1630,743 @@ fn run_all_u0_scenarios() {
         Path::new(SYSTEMD_SOCK).exists(),
         "systemd-activated socket must NOT be unlinked on SIGTERM"
     );
+}
+
+/// Runs `f` in a forked child process and waits for it.
+fn run_in_child(f: impl FnOnce()) {
+    let parent_pid = getpid();
+    let pid = fork_process(|| {
+        arm_child_pdeathsig(parent_pid);
+        f();
+        0
+    })
+    .unwrap();
+    assert_eq!(ChildGuard::new(pid).wait(), 0, "test child failed");
+}
+
+/// A `tmpfs` mount that is removed on drop, also if a check fails in between.
+struct TmpfsGuard<'a>(&'a str);
+
+impl<'a> TmpfsGuard<'a> {
+    fn mount(target: &'a str) -> Self {
+        mount("tmpfs", target, "tmpfs", MountFlags::empty(), None)
+            .unwrap_or_else(|e| panic!("mount tmpfs on '{target}' failed: {e}"));
+        Self(target)
+    }
+}
+
+impl Drop for TmpfsGuard<'_> {
+    fn drop(&mut self) {
+        let result = unmount(self.0, UnmountFlags::NOFOLLOW);
+        // A second panic would abort the test and hide the first one.
+        if !std::thread::panicking() {
+            result.unwrap_or_else(|e| panic!("unmount '{}' failed: {e}", self.0));
+        }
+    }
+}
+
+/// Opens `path` itself, without following it if it is a symlink.
+fn open_path(path: impl AsRef<Path>) -> OwnedFd {
+    let p = path.as_ref();
+    openat(
+        CWD,
+        p,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap_or_else(|e| panic!("open '{}' failed: {e}", p.display()))
+}
+
+/// Opens both lower layers made by [`setup_podman_like_overlay`].
+fn open_lowers(base: &str) -> Vec<OwnedFd> {
+    ["layer2/diff", "layer1/diff"]
+        .map(|rel| open_path(format!("{base}/{rel}")))
+        .into()
+}
+
+/// Like [`open_lowers`], followed by `upperdir` and `workdir` as [`request_mount`] expects them.
+fn open_rw_layers(base: &str, upper: &str, work: &str) -> Vec<OwnedFd> {
+    let mut fds = open_lowers(base);
+    fds.extend([upper, work].map(|rel| open_path(format!("{base}/{rel}"))));
+    fds
+}
+
+const RW: WireOverlayMode = WireOverlayMode::ReadWrite { volatile: false };
+const RO: WireOverlayMode = WireOverlayMode::ReadOnly;
+
+/// Sends a keep-id mount request for the layers `fds` to the regression daemon, from this process
+/// and without the checks that `idmap-overlay-client` does first.
+///
+/// `fds` are the lower layers, followed by `upperdir` and `workdir` if `mode` is [`RW`]. A returned
+/// overlay mount is closed again.
+fn request_mount(mode: WireOverlayMode, fds: &[OwnedFd]) -> MountResponseWire {
+    let idmaps = IdmapSpec::new(
+        vec![
+            PodmanMapExtent::new(ContainerUid(0), PauseUid(1), 1001).unwrap(),
+            PodmanMapExtent::new(ContainerUid(1001), PauseUid(0), 1).unwrap(),
+            PodmanMapExtent::new(ContainerUid(1002), PauseUid(1002), 64533).unwrap(),
+        ],
+        vec![
+            PodmanMapExtent::new(ContainerGid(0), PauseGid(1), 1001).unwrap(),
+            PodmanMapExtent::new(ContainerGid(1001), PauseGid(0), 1).unwrap(),
+            PodmanMapExtent::new(ContainerGid(1002), PauseGid(1002), 64533).unwrap(),
+        ],
+    )
+    .unwrap();
+    let n_lowers = match mode {
+        WireOverlayMode::ReadOnly => fds.len(),
+        WireOverlayMode::ReadWrite { .. } => fds.len() - 2,
+    };
+    let request = MountRequestWire::new(mode, n_lowers.try_into().unwrap(), idmaps).unwrap();
+
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    set_socket_timeouts(&sock, Duration::from_secs(10)).unwrap();
+    connect(&sock, &SocketAddrUnix::new(REGRESSION_SOCK).unwrap()).unwrap();
+    let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+    send_with_fds(&sock, &request.encode(), &borrowed).unwrap();
+
+    let (bytes, reply_fds) = recv_with_fds(&sock, MAX_RESPONSE_WIRE_BYTES, 1).unwrap();
+    let response = MountResponseWire::decode(&bytes).unwrap();
+    assert_eq!(
+        reply_fds.len(),
+        usize::from(response == MountResponseWire::Ok)
+    );
+    response
+}
+
+#[track_caller]
+fn assert_accepted(label: &str, mode: WireOverlayMode, fds: &[OwnedFd]) {
+    assert_eq!(request_mount(mode, fds), MountResponseWire::Ok, "{label}");
+}
+
+/// Checks that the regression daemon rejects a request with `EPERM` and exactly `message`, and logs
+/// a reason that contains `logged_reason`.
+///
+/// The log is needed because the reply is the same for every rejected backing directory. Without
+/// it, a request rejected for some other reason would go unnoticed.
+#[track_caller]
+fn assert_rejected(
+    label: &str,
+    mode: WireOverlayMode,
+    fds: &[OwnedFd],
+    message: &str,
+    logged_reason: &str,
+) {
+    let log_len = fs::read(REGRESSION_LOG).unwrap().len();
+    assert_eq!(
+        request_mount(mode, fds),
+        MountResponseWire::Err {
+            errno: Errno::PERM.raw_os_error(),
+            message: message.to_owned(),
+        },
+        "{label}"
+    );
+
+    // The daemon writes the log line only after sending the reply.
+    let start = Instant::now();
+    let logged = loop {
+        let logged = fs::read_to_string(REGRESSION_LOG)
+            .unwrap()
+            .split_off(log_len);
+        if logged.ends_with('\n') {
+            break logged;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{label}: rejection was not logged"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(logged.lines().count(), 1, "{label}: {logged}");
+    assert!(
+        logged.contains(logged_reason),
+        "{label}: expected '{logged_reason}' in: {logged}"
+    );
+}
+
+/// Mounts the keep-id overlay of the container directory `ctr` in `base` with the real client.
+#[track_caller]
+fn mount_keepid_via_client(label: &str, base: &str, ctr: &str) {
+    let out = run_client(
+        REGRESSION_SOCK,
+        Some(base),
+        &[
+            "-o",
+            &format!(
+                "lowerdir=l/L2SHORT:l/L1SHORT,upperdir={ctr}/diff,workdir={ctr}/work,uidmapping=:{KEEPID_OPT},gidmapping=:{KEEPID_OPT}"
+            ),
+            &format!("{ctr}/merged"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{label}: mount failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Runs scenarios 14 to 23 against a daemon of their own, whose log they check.
+fn run_security_regressions() {
+    let log = fs::File::create(REGRESSION_LOG).unwrap();
+    // `U1` reads the log. The umask may be stricter than this.
+    fs::set_permissions(REGRESSION_LOG, fs::Permissions::from_mode(0o644)).unwrap();
+    let daemon = spawn_daemon_with_stderr(
+        &[
+            "--socket",
+            REGRESSION_SOCK,
+            "--socket-mode",
+            "0666",
+            "--allow-root",
+            ALLOW_ROOT,
+            "--priv-mp",
+            "/mnt/run/priv_mp",
+            "--subuid",
+            "/mnt/etc/subuid",
+            "--subgid",
+            "/mnt/etc/subgid",
+        ],
+        log.into(),
+    );
+    wait_for_socket_ready(REGRESSION_SOCK);
+
+    scenario_14_container_symlinks_resolve();
+    scenario_15_file_capabilities_are_copied_up();
+    scenario_16_isolated_username_lookup();
+    scenario_17_backslash_in_upper_or_work_is_rejected();
+    scenario_18_peer_without_capabilities_is_rejected();
+    scenario_19_peer_in_daemon_user_namespace_is_rejected();
+    scenario_20_rejections_reveal_nothing_about_paths();
+    scenario_21_read_only_upperdir_is_rejected();
+    scenario_22_hiding_mounts_are_rejected();
+    scenario_23_spoofed_legacy_marker_is_ignored();
+
+    daemon.stop();
+}
+
+/// The backing mount has `MOUNT_ATTR_NOSYMFOLLOW`, which must not affect symlinks in the container.
+fn scenario_14_container_symlinks_resolve() {
+    let base = format!("{ALLOW_ROOT}/t_symlink");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_symlink", 1001, 1001);
+    for (target, name) in [("rootfile", "filelink"), ("wdir", "dirlink")] {
+        let link = format!("{base}/layer1/diff/{name}");
+        symlink(target, &link).unwrap();
+        lchown_path(&link, 1001, 1001);
+    }
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        mount_keepid_via_client("Scenario 14", &base, "ctr");
+        let merged = format!("{base}/ctr/merged");
+        run_in_u2(&merged, KEEPID_U2_MAP, KEEPID_U2_MAP, || {
+            assert_eq!(fs::read_link("filelink").unwrap(), Path::new("rootfile"));
+            assert_eq!(fs::read_to_string("filelink").unwrap(), "root\n");
+            assert_eq!(fs::read_to_string("dirlink/todel").unwrap(), "del\n");
+        });
+        unmount_retry_ebusy(&merged);
+    });
+}
+
+const CAPABILITY_XATTR: &str = "security.capability";
+
+/// Encodes a `security.capability` value that grants `CAP_NET_RAW` as permitted and effective.
+///
+/// With a `rootid` it is a version 3 value (`vfs_ns_cap_data`), otherwise version 2.
+fn file_capability(rootid: Option<u32>) -> Vec<u8> {
+    const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+    const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+    const VFS_CAP_FLAGS_EFFECTIVE: u32 = 1;
+    const CAP_NET_RAW: u32 = 13;
+
+    let revision = match rootid {
+        Some(_) => VFS_CAP_REVISION_3,
+        None => VFS_CAP_REVISION_2,
+    };
+    // Permitted and inheritable bits, first those of capabilities 0 to 31, then 32 to 63.
+    let words = [
+        revision | VFS_CAP_FLAGS_EFFECTIVE,
+        1 << CAP_NET_RAW,
+        0,
+        0,
+        0,
+    ];
+    words
+        .into_iter()
+        .chain(rootid)
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+#[track_caller]
+fn assert_file_capability(label: &str, path: impl AsRef<Path>, expected: &[u8]) {
+    let mut buf = [0u8; 64];
+    let len = getxattr(path.as_ref(), CAPABILITY_XATTR, &mut buf)
+        .unwrap_or_else(|e| panic!("{label}: getxattr failed: {e}"));
+    assert_eq!(&buf[..len], expected, "{label}");
+}
+
+/// Setting file capabilities in the container copies the file up. The kernel does this with the
+/// worker's credentials, so the worker must keep `CAP_SETFCAP`.
+fn scenario_15_file_capabilities_are_copied_up() {
+    let base = format!("{ALLOW_ROOT}/t_filecap");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_filecap", 1001, 1001);
+    let upper_file = format!("{base}/ctr/diff/rootfile");
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        mount_keepid_via_client("Scenario 15", &base, "ctr");
+        let merged = format!("{base}/ctr/merged");
+        run_in_u2(&merged, KEEPID_U2_MAP, KEEPID_U2_MAP, || {
+            let value = file_capability(Some(0));
+            assert_eq!(value.len(), 24);
+            setxattr("rootfile", CAPABILITY_XATTR, &value, XattrFlags::empty()).unwrap();
+            // The kernel presents a value whose `rootid` is the reader's own root as version 2.
+            assert_file_capability("Scenario 15 in U2", "rootfile", &file_capability(None));
+        });
+        // Container root is UID 1 here.
+        assert_file_capability(
+            "Scenario 15 in U1",
+            format!("{merged}/rootfile"),
+            &file_capability(Some(1)),
+        );
+        unmount_retry_ebusy(&merged);
+    });
+
+    // Container root is stored as UID 1001 on disk.
+    assert_file_capability(
+        "Scenario 15 on disk",
+        &upper_file,
+        &file_capability(Some(1001)),
+    );
+    assert_eq!(fs::read_to_string(&upper_file).unwrap(), "root\n");
+    assert_eq!(
+        getxattr(
+            format!("{base}/layer1/diff/rootfile"),
+            CAPABILITY_XATTR,
+            &mut [0u8; 64]
+        ),
+        Err(Errno::NODATA),
+        "Scenario 15: lower layer must not change"
+    );
+}
+
+/// The lookup helper needs privileges to switch to the peer's IDs, so unit tests cannot cover it.
+fn scenario_16_isolated_username_lookup() {
+    let lookup = |uid| lookup_username_by_uid_isolated(HostUid(uid), HostUid(1001), HostGid(1001));
+    assert_eq!(lookup(0), Ok(Some("root".to_owned())));
+    assert_eq!(lookup(u32::MAX - 1), Ok(None));
+}
+
+/// `overlayfs` removes backslashes from `upperdir` and `workdir`, so it would use another directory
+/// than the one that was checked.
+fn scenario_17_backslash_in_upper_or_work_is_rejected() {
+    let base = format!("{ALLOW_ROOT}/t_backslash");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_backslash", 1001, 1001);
+    for name in [r"di\ff", r"wo\rk"] {
+        mkdir_owned(format!("{base}/ctr/{name}"), 0o755, 1001, 1001);
+    }
+    let cases = [
+        ("upperdir", r"ctr/di\ff", "ctr/work"),
+        ("workdir", "ctr/diff", r"ctr/wo\rk"),
+    ];
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        for (option, upper, work) in cases {
+            let label = format!("Scenario 17 ({option})");
+            let out = run_client(
+                REGRESSION_SOCK,
+                Some(&base),
+                &[
+                    "-o",
+                    &format!(
+                        "lowerdir=l/L2SHORT:l/L1SHORT,upperdir={upper},workdir={work},uidmapping=:{KEEPID_OPT},gidmapping=:{KEEPID_OPT}"
+                    ),
+                    "ctr/merged",
+                ],
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{label}: {stderr}");
+            assert!(stderr.contains("backslash"), "{label}: {stderr}");
+
+            // The daemon must not rely on the client for this.
+            assert_rejected(
+                &label,
+                RW,
+                &open_rw_layers(&base, upper, work),
+                DIR_REJECTED,
+                "path contains backslash",
+            );
+        }
+        assert_accepted(
+            "Scenario 17 without backslash",
+            RW,
+            &open_rw_layers(&base, "ctr/diff", "ctr/work"),
+        );
+    });
+}
+
+fn scenario_18_peer_without_capabilities_is_rejected() {
+    let base = format!("{ALLOW_ROOT}/t_capless");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_capless", 1001, 1001);
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        let lowers = open_lowers(&base);
+        assert_accepted("Scenario 18 with capabilities", RO, &lowers);
+        clear_all_caps().unwrap();
+        assert_rejected(
+            "Scenario 18",
+            RO,
+            &lowers,
+            "peer lacks the required credentials",
+            "peer lacks required capabilities",
+        );
+    });
+}
+
+/// `U0` stands in for the host's initial user namespace here, since the daemon runs in it.
+fn scenario_19_peer_in_daemon_user_namespace_is_rejected() {
+    let base = format!("{ALLOW_ROOT}/t_same_userns");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_same_userns", 1001, 1001);
+    let lowers = open_lowers(&base);
+
+    let root_message = "host root (uid 0) is not permitted to use idmap-overlayd";
+    assert_rejected(
+        "Scenario 19 (root)",
+        RO,
+        &lowers,
+        root_message,
+        "stage=auth",
+    );
+
+    run_in_child(|| {
+        set_resgid(HostGid(1001)).unwrap();
+        set_resuid(HostUid(1001)).unwrap();
+        // Let the daemon open this process's namespaces, as in `run_in_u1`. Changing the UID cleared
+        // the flag, and the daemon has no privileges over memory created outside `U0`.
+        set_dumpable(true).unwrap();
+        assert_rejected(
+            "Scenario 19 (non-root)",
+            RO,
+            &lowers,
+            "peer is in the daemon's own user namespace",
+            "stage=auth",
+        );
+    });
+}
+
+/// The names in a directory made by [`create_oracle_targets`]. All but the last are what a caller
+/// might want to learn about.
+const ORACLE_NAMES: [&str; 5] = ["missing", "file", "link", "root_owned", "existing"];
+
+/// Creates `dir` with one entry of a different kind for each of [`ORACLE_NAMES`], except `missing`.
+fn create_oracle_targets(dir: &str, owner: u32) {
+    mkdir_owned(dir, 0o700, owner, owner);
+    write_owned(format!("{dir}/file"), "secret\n", 1001, 1001);
+    let link = format!("{dir}/link");
+    symlink("existing", &link).unwrap();
+    lchown_path(&link, 1001, 1001);
+    mkdir_owned(format!("{dir}/root_owned"), 0o755, 0, 0);
+    mkdir_owned(format!("{dir}/existing"), 0o755, 1001, 1001);
+}
+
+/// A caller must not be able to tell why a backing directory was rejected, since that would reveal
+/// facts about files it cannot access.
+///
+/// In its own mount namespace, a caller can put directories it owns at any path that it can mount
+/// something on. The daemon then looks up the same path in its own namespace, with privileges that
+/// the caller does not have.
+fn scenario_20_rejections_reveal_nothing_about_paths() {
+    let base = format!("{ALLOW_ROOT}/t_oracle");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_oracle", 1001, 1001);
+    // The caller cannot look into `private`. It can into `shared`, which is therefore accepted as
+    // the common parent directory of several layers.
+    let private = format!("{base}/private");
+    let shared = format!("{base}/shared");
+    create_oracle_targets(&private, 0);
+    create_oracle_targets(&shared, 1001);
+    // On the same filesystem as the targets, unlike the caller's tmpfs.
+    let decoys = format!("{base}/decoys");
+    mkdir_owned(&decoys, 0o755, 1001, 1001);
+    for name in ORACLE_NAMES {
+        mkdir_owned(format!("{decoys}/{name}"), 0o755, 1001, 1001);
+    }
+
+    let missing = "failed: No such file or directory (os error 2)";
+    let not_dir = "failed: Not a directory (os error 20)";
+    let is_link = "failed: Too many levels of symbolic links (os error 40)";
+
+    // Each layer is the common parent directory of the request at the same time.
+    let opening = |name: &str, error: &str| {
+        // The log escapes quotes.
+        format!(r"openat2(allow_root, \'t_oracle/private/{name}\') {error}")
+    };
+    let expect_private = |root_owned: &str, existing: &str| {
+        [
+            opening("missing", missing),
+            opening("file", not_dir),
+            opening("link", is_link),
+            root_owned.to_owned(),
+            existing.to_owned(),
+        ]
+    };
+    let probe_private = |cover: &str, expected: [String; 5]| {
+        assert_eq!(
+            fs::read_dir(&private).map(Iterator::count).unwrap(),
+            ORACLE_NAMES.len(),
+            "the targets must be covered"
+        );
+        for (name, logged_reason) in ORACLE_NAMES.into_iter().zip(expected) {
+            assert_rejected(
+                &format!("Scenario 20 ({cover} over {name})"),
+                RO,
+                &[open_path(format!("{private}/{name}"))],
+                DIR_REJECTED,
+                &logged_reason,
+            );
+        }
+    };
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        assert!(
+            fs::read_dir(&private).is_err(),
+            "caller must have no access"
+        );
+        let _cover = TmpfsGuard::mount(&private);
+        for name in ORACLE_NAMES {
+            fs::create_dir(format!("{private}/{name}")).unwrap();
+        }
+        let other_fs = "common_base resides on a different filesystem than layers";
+        probe_private("tmpfs", expect_private(other_fs, other_fs));
+    });
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        mount_bind(&decoys, &private).unwrap();
+        probe_private(
+            "bind mount",
+            expect_private(
+                "common_base owned by unauthorized uid=0 gid=0",
+                "TOCTOU identity mismatch on backing layer 0",
+            ),
+        );
+    });
+
+    // With a second layer, `shared` is the common parent directory, and the daemon looks up each
+    // layer beneath it.
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        mount_bind(&decoys, &shared).unwrap();
+        let opening =
+            |name: &str, error: &str| format!(r"openat2(base_fd, \'{name}\') for layer 0 {error}");
+        for (name, logged_reason) in [
+            ("missing", opening("missing", missing)),
+            ("file", opening("file", not_dir)),
+            ("link", opening("link", is_link)),
+            (
+                "root_owned",
+                "TOCTOU identity mismatch on backing layer 0".to_owned(),
+            ),
+        ] {
+            let layers = [name, "existing"].map(|n| open_path(format!("{shared}/{n}")));
+            assert_rejected(
+                &format!("Scenario 20 (layer over {name})"),
+                RO,
+                &layers,
+                DIR_REJECTED,
+                &logged_reason,
+            );
+        }
+    });
+
+    // File descriptors that are not acceptable themselves.
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        let deleted_path = format!("{base}/deleted");
+        fs::create_dir(&deleted_path).unwrap();
+        let deleted = open_path(&deleted_path);
+        fs::remove_dir(&deleted_path).unwrap();
+
+        for (label, fd, logged_reason) in [
+            (
+                "outside --allow-root",
+                open_path("/mnt/outside_user"),
+                "path is outside configured --allow-root prefixes",
+            ),
+            (
+                "regular file",
+                open_path(format!("{shared}/file")),
+                "backing fd 0 is not a directory",
+            ),
+            (
+                "symlink",
+                open_path(format!("{shared}/link")),
+                "backing fd 0 is not a directory",
+            ),
+            (
+                "wrong owner",
+                open_path(format!("{ALLOW_ROOT}/root_owned_dir")),
+                "backing fd 0 owned by unauthorized uid=0 gid=0",
+            ),
+            ("deleted", deleted, "backing fd 0 is unlinked"),
+        ] {
+            let label = format!("Scenario 20 (FD: {label})");
+            assert_rejected(&label, RO, &[fd], DIR_REJECTED, logged_reason);
+        }
+    });
+}
+
+/// The daemon creates the overlay from its own view of the layers, so it would bypass a read-only
+/// mount in the peer's namespace.
+fn scenario_21_read_only_upperdir_is_rejected() {
+    let base = format!("{ALLOW_ROOT}/t_ro_upper");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_ro_upper", 1001, 1001);
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        let open = || open_rw_layers(&base, "ctr/diff", "ctr/work");
+        assert_accepted("Scenario 21 without read-only mount", RW, &open());
+
+        let upper = format!("{base}/ctr/diff");
+        mount_bind(&upper, &upper).unwrap();
+        mount_remount(&upper, MountFlags::BIND | MountFlags::RDONLY, "").unwrap();
+        assert_rejected(
+            "Scenario 21",
+            RW,
+            &open(),
+            DIR_REJECTED,
+            "upperdir or workdir is on a read-only mount",
+        );
+    });
+}
+
+/// Mounts that hide part of the layers, in either mount namespace, must block a request. The mounts
+/// that Podman itself makes must not.
+fn scenario_22_hiding_mounts_are_rejected() {
+    // A mount next to the layers in the daemon's namespace.
+    let base = format!("{ALLOW_ROOT}/t_u0_submount");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_u0_submount", 1001, 1001);
+    let hole = format!("{base}/hole");
+    mkdir_owned(&hole, 0o755, 1001, 1001);
+    let hole_mount = TmpfsGuard::mount(&hole);
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        assert_rejected(
+            "Scenario 22 (U0 submount)",
+            RO,
+            &open_lowers(&base),
+            DIR_REJECTED,
+            "common_base has a mount on or beneath it in the daemon",
+        );
+    });
+    drop(hole_mount);
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        assert_accepted("Scenario 22 (no U0 submount)", RO, &open_lowers(&base));
+    });
+
+    // A mount inside a layer in the peer's namespace.
+    let base = format!("{ALLOW_ROOT}/t_u1_submount");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_u1_submount", 1001, 1001);
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        assert_accepted("Scenario 22 (no U1 submount)", RO, &open_lowers(&base));
+        let covered = format!("{base}/layer1/diff/wdir");
+        let _mount = TmpfsGuard::mount(&covered);
+        assert_rejected(
+            "Scenario 22 (U1 submount)",
+            RO,
+            &open_lowers(&base),
+            DIR_REJECTED,
+            "mount namespace hides part of common_base",
+        );
+    });
+
+    // Podman's own mounts: the overlay of another container next to the layers, and the bind mount
+    // of the directory that contains all layers onto itself.
+    let base = format!("{ALLOW_ROOT}/t_siblings");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_siblings", 1001, 1001);
+    mkdir_owned(format!("{base}/ctr2"), 0o700, 1001, 1001);
+    for sub in ["diff", "work", "merged"] {
+        mkdir_owned(format!("{base}/ctr2/{sub}"), 0o755, 1001, 1001);
+    }
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        for self_bind in [false, true] {
+            let label = format!("Scenario 22 (siblings, self_bind={self_bind})");
+            if self_bind {
+                mount_bind(&base, &base).unwrap();
+            }
+            for ctr in ["ctr", "ctr2"] {
+                mount_keepid_via_client(&label, &base, ctr);
+            }
+            for ctr in ["ctr", "ctr2"] {
+                let merged = format!("{base}/{ctr}/merged");
+                assert_eq!(
+                    fstatfs_magic(fs::File::open(&merged).unwrap()),
+                    Ok(OVERLAYFS_SUPER_MAGIC),
+                    "{label}"
+                );
+                assert_lstat_uid_gid(&label, format!("{merged}/rootfile"), 1, 1);
+                unmount_retry_ebusy(&merged);
+            }
+            if self_bind {
+                unmount_retry_ebusy(&base);
+            }
+        }
+    });
+
+    // Another directory mounted over a layer. The layer FD then is that directory, but its path is
+    // the layer's.
+    let base = format!("{ALLOW_ROOT}/t_swapped");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_swapped", 1001, 1001);
+    let decoy = format!("{base}/decoy");
+    mkdir_owned(&decoy, 0o755, 1001, 1001);
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        assert_accepted("Scenario 22 (not swapped)", RO, &open_lowers(&base));
+        mount_bind(&decoy, format!("{base}/layer1/diff")).unwrap();
+        assert_rejected(
+            "Scenario 22 (swapped)",
+            RO,
+            &open_lowers(&base),
+            DIR_REJECTED,
+            "TOCTOU identity mismatch on backing layer 1",
+        );
+    });
+}
+
+/// An image can set any `user.*` xattr on `diff`, so the legacy marker there must not keep whiteouts
+/// from being converted.
+fn scenario_23_spoofed_legacy_marker_is_ignored() {
+    let base = format!("{ALLOW_ROOT}/t_spoofed");
+    setup_podman_like_overlay(ALLOW_ROOT, "t_spoofed", 1001, 1001);
+    let diff = format!("{base}/layer2/diff");
+    mkdir_owned(format!("{diff}/wdir"), 0o755, 1001, 1001);
+    write_owned(format!("{diff}/wdir/.wh.todel"), "", 1001, 1001);
+    setxattr(
+        &diff,
+        LEGACY_WHITEOUT_MARKER_XATTR,
+        b"1",
+        XattrFlags::empty(),
+    )
+    .unwrap();
+
+    run_in_u1(U1_STD_MAP, U1_STD_MAP, || {
+        mount_keepid_via_client("Scenario 23", &base, "ctr");
+        let merged = format!("{base}/ctr/merged");
+        run_in_u2(&merged, KEEPID_U2_MAP, KEEPID_U2_MAP, || {
+            for hidden in ["wdir/todel", "wdir/.wh.todel"] {
+                assert_eq!(lstat(hidden).unwrap_err(), Errno::NOENT, "{hidden}");
+            }
+        });
+        unmount_retry_ebusy(&merged);
+    });
+
+    assert_eq!(
+        lstat(format!("{diff}/wdir/.wh.todel")).unwrap_err(),
+        Errno::NOENT
+    );
+    assert_whiteout_chr00(
+        "Scenario 23 whiteout",
+        format!("{diff}/wdir/todel"),
+        1001,
+        1001,
+    );
+    assert_whiteout_marker(&format!("{base}/layer2"));
 }
 
 fn main() {
@@ -1663,5 +2439,5 @@ fn main() {
     drop((p2c_w, c2p_r));
 
     assert_eq!(u0_guard.wait(), 0, "U0 E2E harness failed");
-    println!("namespace_e2e: all 13 3-level namespace E2E scenarios passed");
+    println!("namespace_e2e: all 23 3-level namespace E2E scenarios passed");
 }
