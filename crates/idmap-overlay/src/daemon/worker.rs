@@ -36,7 +36,7 @@ use crate::daemon::supervisor::WorkerHandler;
 use crate::daemon::{AllowRoot, SUID_DUMPABLE_PATH, StartupError, check_suid_dumpable_at};
 use crate::sys::mount::{AtFlags, MountAttrIdmap, OpenTreeFlags, mount_setattr_idmap, open_tree};
 use crate::sys::ns::{
-    create_mapping_userns, get_mntns_id, lookup_username_by_uid, pidfd_get_mnt_ns,
+    create_mapping_userns, get_mntns_id, lookup_username_by_uid_isolated, pidfd_get_mnt_ns,
     pidfd_get_user_ns, set_dumpable,
 };
 use crate::sys::openat2::{
@@ -896,8 +896,10 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         let peer = authenticate_peer(cfd)?;
 
         audit.stage = "username";
-        let username = lookup_username_by_uid(peer.uid)
-            .map_err(|e| WorkerOutcome::err(e, "username lookup failed"))?;
+        // This may run code of third-party NSS modules, so do it as the peer in a child without our
+        // FDs and capabilities. If it hangs, the supervisor's watchdog ends it along with us.
+        let username = lookup_username_by_uid_isolated(peer.uid, peer.uid, peer.gid)
+            .map_err(|e| WorkerOutcome::err_with_detail(e, "username lookup failed", e))?;
 
         audit.stage = "subid";
         check_nsswitch(
