@@ -546,6 +546,32 @@ fn verify_in_u2(cfg: &U2Checks<'_>) {
     }
 }
 
+/// Unmounts `merged` after `verify_in_u2`, tolerating only a short-lived `EBUSY`.
+///
+/// The kernel can keep the mount busy for a few hundred microseconds after the U2 child that did
+/// file I/O in it has been reaped. The child's working directory is not the cause, so leaving
+/// `merged` before exit does not help. Any other errno, or `EBUSY` outlasting the budget (a real
+/// leaked reference), panics.
+#[track_caller]
+fn unmount_retry_ebusy(merged: &str) {
+    const RETRY_INTERVAL: Duration = Duration::from_micros(500);
+    const RETRY_BUDGET: Duration = Duration::from_millis(50);
+
+    let start = Instant::now();
+    loop {
+        match unmount(merged, UnmountFlags::NOFOLLOW) {
+            Ok(()) => return,
+            Err(Errno::BUSY) if start.elapsed() < RETRY_BUDGET => {
+                std::thread::sleep(RETRY_INTERVAL);
+            }
+            Err(Errno::BUSY) => {
+                panic!("unmount '{merged}' still EBUSY after {RETRY_BUDGET:?}: leaked reference?")
+            }
+            Err(e) => panic!("unmount '{merged}' failed: {e}"),
+        }
+    }
+}
+
 fn run_in_u1(u1_umap: &str, u1_gmap: &str, f: impl FnOnce()) {
     let (p2c_r, p2c_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
     let (c2p_r, c2p_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
@@ -844,11 +870,7 @@ fn run_all_u0_scenarios() {
             do_asym_check: false,
             do_copyup_1001: true,
         });
-        unmount(
-            format!("{ALLOW_ROOT}/t_keepid/ctr/merged"),
-            UnmountFlags::NOFOLLOW,
-        )
-        .unwrap();
+        unmount_retry_ebusy(&format!("{ALLOW_ROOT}/t_keepid/ctr/merged"));
 
         // Scenario 2: Asymmetric uidmapping (keep-id uid=1000) != gidmapping (keep-id gid=1001).
         let out = run_client(
@@ -875,11 +897,7 @@ fn run_all_u0_scenarios() {
             do_asym_check: true,
             do_copyup_1001: false,
         });
-        unmount(
-            format!("{ALLOW_ROOT}/t_asym/ctr/merged"),
-            UnmountFlags::NOFOLLOW,
-        )
-        .unwrap();
+        unmount_retry_ebusy(&format!("{ALLOW_ROOT}/t_asym/ctr/merged"));
 
         // Scenario 3: Single-axis uidmapping-only (omitted gidmapping -> identity over peer_gid_map).
         let out = run_client(
@@ -922,11 +940,7 @@ fn run_all_u0_scenarios() {
             do_asym_check: false,
             do_copyup_1001: true,
         });
-        unmount(
-            format!("{ALLOW_ROOT}/t_uid_only/ctr/merged"),
-            UnmountFlags::NOFOLLOW,
-        )
-        .unwrap();
+        unmount_retry_ebusy(&format!("{ALLOW_ROOT}/t_uid_only/ctr/merged"));
 
         // Scenario 4: --userns=auto style (0:1000:5000, pause UID/GID 0 completely excluded).
         let out = run_client(
@@ -953,11 +967,7 @@ fn run_all_u0_scenarios() {
             do_asym_check: false,
             do_copyup_1001: true,
         });
-        unmount(
-            format!("{ALLOW_ROOT}/t_auto/ctr/merged"),
-            UnmountFlags::NOFOLLOW,
-        )
-        .unwrap();
+        unmount_retry_ebusy(&format!("{ALLOW_ROOT}/t_auto/ctr/merged"));
 
         // Scenario 5: Sibling prefixes (l1 vs l10), RO mount under root-owned parent + MOUNT_ATTR_RDONLY (EROFS), and n==1 RO EINVAL.
         let out = run_client(
@@ -1058,7 +1068,7 @@ fn run_all_u0_scenarios() {
             do_asym_check: false,
             do_copyup_1001: true,
         });
-        unmount(format!("{space_base}/ctr/merged"), UnmountFlags::NOFOLLOW).unwrap();
+        unmount_retry_ebusy(&format!("{space_base}/ctr/merged"));
 
         // Scenario 7: Direct rootless fast-path (no uidmapping/gidmapping, nonexistent socket proves zero IPC!).
         let out = run_client(
@@ -1189,11 +1199,7 @@ fn run_all_u0_scenarios() {
             do_asym_check: false,
             do_copyup_1001: true,
         });
-        unmount(
-            format!("{ALLOW_ROOT}/t_systemd/ctr/merged"),
-            UnmountFlags::NOFOLLOW,
-        )
-        .unwrap();
+        unmount_retry_ebusy(&format!("{ALLOW_ROOT}/t_systemd/ctr/merged"));
 
         // Scenario 11: Concurrent saturation + stalled-client watchdog recovery.
         let stalled = socket_with(
