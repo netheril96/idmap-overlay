@@ -17,7 +17,7 @@ Rootless Podman falls back to copying and `chown`ing entire image layers wheneve
 
 ## Requirements
 
-- Linux kernel **6.12+** (tested on Debian 13 `6.12.122+deb13-amd64`) with a backing filesystem supporting `MOUNT_ATTR_IDMAP` (`xfs`, `ext4`, `btrfs`, `tmpfs`) and `user.*` xattrs.
+- Linux kernel **6.12+** (tested on Debian 13 `6.12.122+deb13-amd64`) with a backing filesystem supporting `MOUNT_ATTR_IDMAP` and `user.*` xattrs: `ext4`, `xfs`, `btrfs`, `tmpfs`, or `zfs` (OpenZFS 2.2 or later, with `xattr=sa` recommended). `idmap-overlayd` rejects layers on any other filesystem, including FUSE filesystems, with `EPERM`.
 - Rootless Podman **5.x** (tested on Podman 5.4.2) with `newuidmap`/`newgidmap` and `fusermount3` (used by Podman to unmount `mount_program` mounts).
 - Rust toolchain (**1.85+** / edition 2024).
 

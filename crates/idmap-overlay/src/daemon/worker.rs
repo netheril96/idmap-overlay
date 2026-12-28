@@ -4,12 +4,13 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use idmap_overlay_core::compose::{ComposeError, choose_worker_pause_id, compose_idmap};
 use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
+use idmap_overlay_core::mount_policy::{MountPolicyError, MountSummary, is_allowed_fs_magic};
 use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
 use idmap_overlay_core::path_policy::{
     PathPolicyError, RelPath, ValidatedRelativeLayers, compute_common_ancestor, match_allow_root,
@@ -29,14 +30,15 @@ use crate::daemon::supervisor::WorkerHandler;
 use crate::daemon::{AllowRoot, SUID_DUMPABLE_PATH, check_suid_dumpable_at};
 use crate::sys::mount::{AtFlags, MountAttrIdmap, OpenTreeFlags, mount_setattr_idmap, open_tree};
 use crate::sys::ns::{
-    create_mapping_userns, lookup_username_by_uid, pidfd_get_mnt_ns, pidfd_get_user_ns,
-    set_dumpable,
+    create_mapping_userns, get_mntns_id, lookup_username_by_uid, pidfd_get_mnt_ns,
+    pidfd_get_user_ns, set_dumpable,
 };
 use crate::sys::openat2::{is_unlinked_or_deleted, openat2_dir_beneath, readlink_proc_fd};
 use crate::sys::sock::{
     SockRecvError, peer_cred, peer_pidfd, pidfd_is_alive, recv_with_fds, send_with_fds,
     set_socket_timeouts,
 };
+use crate::sys::statmount::{statmount, statx_mnt_id_unique};
 
 /// Flags for cloning the backing tree from its already verified directory FD.
 ///
@@ -115,7 +117,7 @@ fn read_optional_subid_file(path: &Path) -> Result<String, WorkerOutcome> {
     }
 }
 
-/// Identity and user-namespace state of a peer that passed [`authenticate_peer`].
+/// Identity and namespace state of a peer that passed [`authenticate_peer`].
 struct AuthenticatedPeer {
     uid: HostUid,
     gid: HostGid,
@@ -124,6 +126,8 @@ struct AuthenticatedPeer {
     userns_fd: OwnedFd,
     /// Effective capabilities held in the user namespace referenced by `userns_fd`.
     cap_eff: u64,
+    /// Unique ID of the peer's mount namespace.
+    mnt_ns_id: u64,
 }
 
 /// The user and mount namespaces a peer was in at one point in time.
@@ -245,6 +249,8 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
     .map_err(|e| WorkerOutcome::err(e, format!("open own userns failed: {e}")))?;
     verify_peer_namespaces(&namespaces, &namespaces_after, &self_userns)?;
     let cap_eff = check_peer_status(&status, cred.uid)?;
+    let mnt_ns_id = get_mntns_id(&namespaces.mnt)
+        .map_err(|e| WorkerOutcome::err(e, format!("get peer mntns ID failed: {e}")))?;
 
     let uid_map = parse_proc_idmap(&uid_map_text)
         .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer uid_map: {e}")))?;
@@ -258,20 +264,78 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         gid_map,
         userns_fd: namespaces.user,
         cap_eff,
+        mnt_ns_id,
     })
+}
+
+/// Looks up the mounts that file descriptors are on.
+trait MountInspector {
+    /// Returns the unique ID of the mount that `fd` is on.
+    fn mnt_id_unique(&self, fd: BorrowedFd<'_>) -> rustix::io::Result<u64>;
+
+    /// Returns the properties of mount `mnt_id` in the mount namespace `mnt_ns_id`, or
+    /// `Errno::NOENT` if that namespace has no such mount.
+    fn stat_mount(&self, mnt_id: u64, mnt_ns_id: u64) -> rustix::io::Result<MountSummary>;
+}
+
+/// [`MountInspector`] that asks the kernel.
+struct KernelMountInspector;
+
+impl MountInspector for KernelMountInspector {
+    fn mnt_id_unique(&self, fd: BorrowedFd<'_>) -> rustix::io::Result<u64> {
+        statx_mnt_id_unique(fd)
+    }
+
+    fn stat_mount(&self, mnt_id: u64, mnt_ns_id: u64) -> rustix::io::Result<MountSummary> {
+        statmount(mnt_id, mnt_ns_id)
+    }
+}
+
+/// Checks that every backing FD is on a mount in the peer's mount namespace `peer_mnt_ns_id`, with
+/// a filesystem in the allowlist.
+fn check_backing_filesystems(
+    recv_fds: &[OwnedFd],
+    peer_mnt_ns_id: u64,
+    inspector: &dyn MountInspector,
+) -> Result<(), WorkerOutcome> {
+    for (idx, fd) in recv_fds.iter().enumerate() {
+        let mnt_id = inspector.mnt_id_unique(fd.as_fd()).map_err(|e| {
+            WorkerOutcome::err(e, format!("get mount ID of backing fd {idx} failed: {e}"))
+        })?;
+        let mount = inspector.stat_mount(mnt_id, peer_mnt_ns_id).map_err(|e| {
+            WorkerOutcome::err(e, format!("statmount on backing fd {idx} failed: {e}"))
+        })?;
+        if !is_allowed_fs_magic(mount.sb_magic) {
+            let err = MountPolicyError::DisallowedFilesystem {
+                magic: mount.sb_magic,
+            };
+            return Err(WorkerOutcome::err(
+                Errno::PERM,
+                format!("backing fd {idx}: {err}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validates every backing directory FD and pins their common ancestor beneath an allow-root.
 ///
-/// Each FD must be a live directory on one filesystem owned by an authorized UID and GID, and must
-/// resolve beneath the returned common-ancestor FD to the same `(st_dev, st_ino)`.
-fn validate_and_prepare_layers(
+/// Each FD must be on an allowed filesystem mounted in the peer's mount namespace, be a live
+/// directory on one filesystem owned by an authorized UID and GID, and resolve beneath the returned
+/// common-ancestor FD to the same `(st_dev, st_ino)`.
+fn validate_and_prepare_layers_with(
     req: &MountRequestWire,
     recv_fds: &[OwnedFd],
     allow_roots: &[AllowRoot],
     allowed_u: &AllowedRanges<HostUid>,
     allowed_g: &AllowedRanges<HostGid>,
+    peer_mnt_ns_id: u64,
+    inspector: &dyn MountInspector,
 ) -> Result<(OwnedFd, ValidatedRelativeLayers), WorkerOutcome> {
+    // Must come first and cover every FD: `fstat` on a FUSE filesystem can block on its server,
+    // which the peer may control.
+    check_backing_filesystems(recv_fds, peer_mnt_ns_id, inspector)?;
+
     let mut layer_info: Vec<(Stat, PathBuf)> = Vec::with_capacity(recv_fds.len());
     let mut common_dev: Option<u64> = None;
 
@@ -476,12 +540,14 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         })?;
 
         // 4. Validate every received layer FD, compute common_base, enforce allow-root + openat2.
-        let (base_fd, validated_layers) = validate_and_prepare_layers(
+        let (base_fd, validated_layers) = validate_and_prepare_layers_with(
             &req,
             &recv_fds,
             &self.allow_roots,
             &allowed_u,
             &allowed_g,
+            peer.mnt_ns_id,
+            &KernelMountInspector,
         )?;
 
         // 5. Create throwaway mapping userns `U_map`.
@@ -608,6 +674,8 @@ impl<B: LayerConfigBackend> MountWorker<B> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::process::Command;
 
     use idmap_overlay_core::ids::{ContainerUid, PauseUid, PodmanMapExtent};
@@ -1011,6 +1079,150 @@ mod tests {
         MountRequestWire::new(WireOverlayMode::ReadOnly, n_lowers, idmaps).unwrap()
     }
 
+    const PEER_MNT_NS_ID: u64 = 7;
+    const EXT4_MAGIC: u64 = 0xEF53;
+    const FUSE_MAGIC: u64 = 0x6573_5546;
+
+    /// Mount namespace `PEER_MNT_NS_ID` with one mount, which every FD is on unless overridden.
+    struct FakeMountInspector {
+        mounts: HashMap<u64, MountSummary>,
+        mnt_id_overrides: HashMap<RawFd, rustix::io::Result<u64>>,
+    }
+
+    impl FakeMountInspector {
+        const DEFAULT_MNT_ID: u64 = 100;
+
+        fn new(sb_magic: u64) -> Self {
+            Self {
+                mounts: HashMap::new(),
+                mnt_id_overrides: HashMap::new(),
+            }
+            .with_mount(Self::DEFAULT_MNT_ID, sb_magic)
+        }
+
+        fn with_mount(mut self, mnt_id: u64, sb_magic: u64) -> Self {
+            let mount = MountSummary {
+                mnt_id,
+                sb_magic,
+                is_read_only: false,
+                is_noexec: false,
+                is_nosymfollow: false,
+                mnt_point: PathBuf::from("/"),
+            };
+            self.mounts.insert(mnt_id, mount);
+            self
+        }
+
+        fn with_mnt_id(mut self, fd: &OwnedFd, mnt_id: rustix::io::Result<u64>) -> Self {
+            self.mnt_id_overrides.insert(fd.as_raw_fd(), mnt_id);
+            self
+        }
+    }
+
+    impl MountInspector for FakeMountInspector {
+        fn mnt_id_unique(&self, fd: BorrowedFd<'_>) -> rustix::io::Result<u64> {
+            self.mnt_id_overrides
+                .get(&fd.as_raw_fd())
+                .copied()
+                .unwrap_or(Ok(Self::DEFAULT_MNT_ID))
+        }
+
+        fn stat_mount(&self, mnt_id: u64, mnt_ns_id: u64) -> rustix::io::Result<MountSummary> {
+            assert_eq!(mnt_ns_id, PEER_MNT_NS_ID);
+            self.mounts.get(&mnt_id).cloned().ok_or(Errno::NOENT)
+        }
+    }
+
+    #[test]
+    fn check_backing_filesystems_enforces_allowlist() {
+        let fds = [open_dir_opath("/").unwrap()];
+        let check = |magic| {
+            check_backing_filesystems(&fds, PEER_MNT_NS_ID, &FakeMountInspector::new(magic))
+        };
+
+        // ext4, xfs, btrfs, tmpfs, and zfs.
+        for magic in [
+            EXT4_MAGIC,
+            0x5846_5342,
+            0x9123_683E,
+            0x0102_1994,
+            0x2FC1_2FC1,
+        ] {
+            assert!(check(magic).is_ok(), "magic {magic:#x}");
+        }
+        // FUSE, overlayfs, and an unknown filesystem.
+        for (magic, hex) in [
+            (FUSE_MAGIC, "0x65735546"),
+            (0x794C_7630, "0x794c7630"),
+            (0xDEAD_BEEF, "0xdeadbeef"),
+        ] {
+            let Err(WorkerOutcome::Error { errno, message }) = check(magic) else {
+                panic!("magic {magic:#x} must be rejected");
+            };
+            assert_eq!(errno, Errno::PERM);
+            assert_eq!(
+                message,
+                format!("backing fd 0: filesystem is not allowed (magic {hex})")
+            );
+        }
+    }
+
+    #[test]
+    fn every_backing_mount_is_checked_before_any_backing_fd_is_accessed() {
+        let Some((allowed_u, allowed_g)) = own_allowed_ranges() else {
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+        // `fstat` would reject FD 0 with `ENOTDIR`, so any other error came before it.
+        let file = tmp.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let fds = [
+            fs::File::open(&file).unwrap().into(),
+            open_dir_opath(tmp.path()).unwrap(),
+        ];
+        let fake = || FakeMountInspector::new(EXT4_MAGIC);
+
+        for (inspector, want_errno, want_message) in [
+            (
+                fake()
+                    .with_mount(101, FUSE_MAGIC)
+                    .with_mnt_id(&fds[1], Ok(101)),
+                Errno::PERM,
+                "backing fd 1: filesystem is not allowed",
+            ),
+            (
+                fake().with_mnt_id(&fds[1], Err(Errno::NOSYS)),
+                Errno::NOSYS,
+                "get mount ID of backing fd 1 failed",
+            ),
+            // The mount is detached or in another namespace.
+            (
+                fake().with_mnt_id(&fds[1], Ok(999)),
+                Errno::NOENT,
+                "statmount on backing fd 1 failed",
+            ),
+            // Control: once all mounts pass, FD 0 is accessed.
+            (fake(), Errno::NOTDIR, "backing fd 0 is not a directory"),
+        ] {
+            match validate_and_prepare_layers_with(
+                &read_only_request(2),
+                &fds,
+                &allow_roots,
+                &allowed_u,
+                &allowed_g,
+                PEER_MNT_NS_ID,
+                &inspector,
+            ) {
+                Err(WorkerOutcome::Error { errno, message }) => {
+                    assert_eq!(errno, want_errno, "got: {message}");
+                    assert!(message.starts_with(want_message), "got: {message}");
+                }
+                other => panic!("expected {want_errno:?} error, got: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn worker_rejects_non_dir_unlinked_dir_and_outside_allow_root_backing_fds() {
         let Some((allowed_u, allowed_g)) = own_allowed_ranges() else {
@@ -1028,20 +1240,24 @@ mod tests {
         fs::write(&regular_file, b"not-a-dir").unwrap();
         let allow_roots = open_allow_roots(std::slice::from_ref(&allowed_dir)).unwrap();
 
-        let assert_rejected =
-            |fd: OwnedFd, want_errno: Errno, want_message: &str| match validate_and_prepare_layers(
+        let inspector = FakeMountInspector::new(EXT4_MAGIC);
+        let assert_rejected = |fd: OwnedFd, want_errno: Errno, want_message: &str| {
+            match validate_and_prepare_layers_with(
                 &req,
                 &[fd],
                 &allow_roots,
                 &allowed_u,
                 &allowed_g,
+                PEER_MNT_NS_ID,
+                &inspector,
             ) {
                 Err(WorkerOutcome::Error { errno, message }) => {
                     assert_eq!(errno, want_errno, "got: {message}");
                     assert!(message.contains(want_message), "got: {message}");
                 }
                 other => panic!("expected {want_errno:?} error, got: {other:?}"),
-            };
+            }
+        };
 
         // 1. Regular file FD -> ENOTDIR
         let reg_fd = openat(
@@ -1075,12 +1291,14 @@ mod tests {
         let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
         let fds = ["l1", "l2/diff"].map(|rel| open_dir_opath(base.join(rel)).unwrap());
 
-        let (base_fd, layers) = validate_and_prepare_layers(
+        let (base_fd, layers) = validate_and_prepare_layers_with(
             &read_only_request(2),
             &fds,
             &allow_roots,
             &allowed_u,
             &allowed_g,
+            PEER_MNT_NS_ID,
+            &FakeMountInspector::new(EXT4_MAGIC),
         )
         .unwrap();
 
