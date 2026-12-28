@@ -6,7 +6,38 @@ use crate::ids::{HostUid, parse_strict_u32};
 const UID_KEY: &str = "Uid";
 const CAP_EFF_KEY: &str = "CapEff";
 
-/// Error returned while parsing `/proc/<pid>/status`.
+// Capability bits from `<linux/capability.h>`.
+const CAP_CHOWN: u64 = 1 << 0;
+const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+const CAP_DAC_READ_SEARCH: u64 = 1 << 2;
+const CAP_FOWNER: u64 = 1 << 3;
+const CAP_FSETID: u64 = 1 << 4;
+const CAP_SETGID: u64 = 1 << 6;
+const CAP_SETUID: u64 = 1 << 7;
+const CAP_SYS_ADMIN: u64 = 1 << 21;
+const CAP_MKNOD: u64 = 1 << 27;
+const CAP_SETFCAP: u64 = 1 << 31;
+
+/// Effective capabilities a peer must hold in its own user namespace to use the daemon.
+pub const REQUIRED_PEER_CAPS: u64 =
+    CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_FOWNER | CAP_SETGID | CAP_SETUID | CAP_SYS_ADMIN;
+
+/// Capabilities the worker may keep in the peer's user namespace while creating the overlay mount.
+///
+/// Overlayfs records the creating process's credentials and uses them for later file operations.
+/// This set is independent of `REQUIRED_PEER_CAPS`: it omits `CAP_SETUID` and `CAP_SETGID`, which
+/// overlayfs does not use, and includes `CAP_SETFCAP` so that setting and copying up
+/// `security.capability` xattrs works.
+pub const MINIMAL_OVERLAY_CAPS: u64 = CAP_CHOWN
+    | CAP_DAC_OVERRIDE
+    | CAP_DAC_READ_SEARCH
+    | CAP_FOWNER
+    | CAP_FSETID
+    | CAP_SYS_ADMIN
+    | CAP_MKNOD
+    | CAP_SETFCAP;
+
+/// Error returned while parsing or verifying `/proc/<pid>/status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcStatusError {
     /// A required line was absent.
@@ -15,6 +46,10 @@ pub enum ProcStatusError {
     DuplicateField(&'static str),
     /// A required line did not have the exact format the kernel writes.
     MalformedField(&'static str),
+    /// The peer's effective UID was not the expected one.
+    EffectiveUidMismatch { expected: HostUid, actual: HostUid },
+    /// The peer lacked these `REQUIRED_PEER_CAPS` bits.
+    MissingCapabilities { missing: u64 },
 }
 
 impl fmt::Display for ProcStatusError {
@@ -26,6 +61,12 @@ impl fmt::Display for ProcStatusError {
             }
             Self::MalformedField(key) => {
                 write!(f, "process status has a malformed '{key}:' line")
+            }
+            Self::EffectiveUidMismatch { expected, actual } => {
+                write!(f, "peer effective UID is {actual}, expected {expected}")
+            }
+            Self::MissingCapabilities { missing } => {
+                write!(f, "peer lacks required capabilities (mask {missing:#018x})")
             }
         }
     }
@@ -67,6 +108,33 @@ pub fn parse_proc_status(content: &str) -> Result<PeerStatus, ProcStatusError> {
         effective_uid: effective_uid.ok_or(ProcStatusError::MissingField(UID_KEY))?,
         effective_caps: effective_caps.ok_or(ProcStatusError::MissingField(CAP_EFF_KEY))?,
     })
+}
+
+/// Verifies that the peer runs as `expected_uid` and holds every `REQUIRED_PEER_CAPS` bit.
+///
+/// The UID is checked first. Returns the peer's full effective capability mask.
+pub fn verify_peer_status(
+    status: PeerStatus,
+    expected_uid: HostUid,
+) -> Result<u64, ProcStatusError> {
+    if status.effective_uid != expected_uid {
+        return Err(ProcStatusError::EffectiveUidMismatch {
+            expected: expected_uid,
+            actual: status.effective_uid,
+        });
+    }
+    let missing = REQUIRED_PEER_CAPS & !status.effective_caps;
+    if missing != 0 {
+        return Err(ProcStatusError::MissingCapabilities { missing });
+    }
+    Ok(status.effective_caps)
+}
+
+/// Returns the `MINIMAL_OVERLAY_CAPS` bits that the peer itself holds, so the worker never keeps a
+/// capability the peer lacks.
+#[must_use]
+pub const fn effective_overlay_caps(peer_cap_eff: u64) -> u64 {
+    MINIMAL_OVERLAY_CAPS & peer_cap_eff
 }
 
 /// Stores a parsed value, rejecting a repeated `key` or a value that failed to parse (`None`).
@@ -250,6 +318,88 @@ NoNewPrivs:\t1
                 Err(ProcStatusError::MalformedField("CapEff")),
                 "value {value:?}"
             );
+        }
+    }
+
+    #[test]
+    fn capability_sets_have_exact_masks() {
+        assert_eq!(REQUIRED_PEER_CAPS, 0x0020_00cb);
+        assert_eq!(MINIMAL_OVERLAY_CAPS, 0x8820_001f);
+        assert_eq!(MINIMAL_OVERLAY_CAPS & CAP_SETFCAP, 1 << 31);
+        assert_eq!(MINIMAL_OVERLAY_CAPS & (CAP_SETUID | CAP_SETGID), 0);
+    }
+
+    #[test]
+    fn verify_peer_status_requires_every_capability() {
+        let uid = HostUid(1001);
+        let verify = |effective_caps| {
+            verify_peer_status(
+                PeerStatus {
+                    effective_uid: uid,
+                    effective_caps,
+                },
+                uid,
+            )
+        };
+
+        for caps in [REQUIRED_PEER_CAPS, u64::MAX] {
+            assert_eq!(verify(caps), Ok(caps), "caps {caps:#x}");
+        }
+
+        for bit in [0, 1, 3, 6, 7, 21] {
+            let missing = 1u64 << bit;
+            for held in [REQUIRED_PEER_CAPS, u64::MAX] {
+                assert_eq!(
+                    verify(held & !missing),
+                    Err(ProcStatusError::MissingCapabilities { missing }),
+                    "bit {bit}, held {held:#x}"
+                );
+            }
+        }
+        for held in [0, !REQUIRED_PEER_CAPS] {
+            assert_eq!(
+                verify(held),
+                Err(ProcStatusError::MissingCapabilities {
+                    missing: REQUIRED_PEER_CAPS
+                }),
+                "held {held:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_peer_status_checks_uid_before_capabilities() {
+        for effective_caps in [u64::MAX, 0] {
+            assert_eq!(
+                verify_peer_status(
+                    PeerStatus {
+                        effective_uid: HostUid(1002),
+                        effective_caps,
+                    },
+                    HostUid(1001),
+                ),
+                Err(ProcStatusError::EffectiveUidMismatch {
+                    expected: HostUid(1001),
+                    actual: HostUid(1002),
+                }),
+                "caps {effective_caps:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_overlay_caps_intersects_with_peer_caps() {
+        let shared = CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_FOWNER | CAP_SYS_ADMIN;
+        // CAP_NET_ADMIN, CAP_SYS_CHROOT, CAP_SYS_PTRACE
+        let unrelated = (1 << 12) | (1 << 18) | (1 << 19);
+        for (peer, expected) in [
+            (0, 0),
+            (u64::MAX, MINIMAL_OVERLAY_CAPS),
+            (REQUIRED_PEER_CAPS, shared),
+            (REQUIRED_PEER_CAPS | (1 << 31), shared | (1 << 31)),
+            (REQUIRED_PEER_CAPS | unrelated, shared),
+        ] {
+            assert_eq!(effective_overlay_caps(peer), expected, "peer {peer:#x}");
         }
     }
 }
