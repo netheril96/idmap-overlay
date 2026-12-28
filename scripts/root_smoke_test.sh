@@ -189,8 +189,12 @@ cleanup() {
     local rc=$?
     set +e
     if [[ -n "$SPAWNED_DAEMON_PID" ]]; then
-        kill -TERM "$SPAWNED_DAEMON_PID" 2>/dev/null || true
+        if kill -0 "$SPAWNED_DAEMON_PID" 2>/dev/null; then
+            kill -TERM "$SPAWNED_DAEMON_PID" 2>/dev/null || true
+        fi
         wait "$SPAWNED_DAEMON_PID" 2>/dev/null || true
+        # The PID may be reused from now on, so never signal it again.
+        SPAWNED_DAEMON_PID=""
     fi
     if [[ -n "$ROOT_OWNED_MARKER" ]]; then
         remove_root_owned_marker
@@ -278,6 +282,15 @@ run_as_user mkdir -m 0755 -- "$OUTSIDE_DIR"
 
 create_root_owned_dir
 
+# Succeeds once the spawned daemon accepts connections. It creates the socket with mode 0, and sets the
+# final mode only after listen().
+spawned_socket_is_ready() {
+    local mode
+    [[ -S "$SOCK_PATH" && ! -L "$SOCK_PATH" ]] &&
+        mode="$(stat -c %a -- "$SOCK_PATH" 2>/dev/null)" &&
+        [[ "$mode" != 0 ]]
+}
+
 # 1. Resolve or spawn idmap-overlayd.
 if [[ -n "$SOCK_PATH" ]]; then
     if [[ ! -S "$SOCK_PATH" ]]; then
@@ -302,11 +315,19 @@ else
     SPAWNED_DAEMON_PID=$!
 
     for _ in $(seq 1 50); do
-        [[ -S "$SOCK_PATH" ]] && break
+        if spawned_socket_is_ready || ! kill -0 "$SPAWNED_DAEMON_PID" 2>/dev/null; then
+            break
+        fi
         sleep 0.05
     done
-    if [[ ! -S "$SOCK_PATH" ]]; then
-        echo "ERROR: spawned idmap-overlayd failed to create socket $SOCK_PATH" >&2
+    startup_error=""
+    if ! kill -0 "$SPAWNED_DAEMON_PID" 2>/dev/null; then
+        startup_error="exited during startup"
+    elif ! spawned_socket_is_ready; then
+        startup_error="did not start listening on $SOCK_PATH in time"
+    fi
+    if [[ -n "$startup_error" ]]; then
+        echo "ERROR: spawned idmap-overlayd $startup_error. Its output was:" >&2
         cat "${ROOT_STAGE}/daemon.log" >&2 || true
         exit 1
     fi
