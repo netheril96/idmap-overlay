@@ -1,22 +1,23 @@
 //! Strictly single-threaded `poll()` + `SignalFd` daemon supervisor with bounded disposable
 //! per-connection `fork()` workers and monotonic `SIGKILL` watchdog deadlines.
 
-use std::fs;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileTypeExt;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{Mode, chmod};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, chmod, fstat, openat, statat, unlinkat};
 use rustix::io::{self, Errno};
 use rustix::net::{
     AddressFamily, SocketAddrUnix, SocketFlags, SocketType, accept_with, bind, listen, socket_with,
 };
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, umask, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, geteuid, kill_process, umask, waitpid};
 
 use crate::sys::ns::fork_process;
+use crate::sys::openat2::{OverflowUidPolicy, validate_safe_dir_chain};
 use crate::sys::sock::{SignalFd, ignore_sigpipe, reset_signals_for_worker};
 
 const LISTEN_BACKLOG: i32 = 64;
@@ -37,25 +38,80 @@ const KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub enum ListenerSocket {
     /// Inherited via systemd socket activation (FD `3`); MUST NOT be unlinked on shutdown.
     Systemd(OwnedFd),
-    /// Bound directly by this daemon process; unlinked on graceful shutdown.
-    Bound { fd: OwnedFd, path: PathBuf },
+    /// Bound directly by this daemon process; unlinked when the supervisor ends, but not if this
+    /// value is dropped before that.
+    Bound {
+        fd: OwnedFd,
+        path: PathBuf,
+        entry: BoundSocketEntry,
+    },
 }
 
 impl ListenerSocket {
-    /// Returns a borrowed descriptor to the underlying listening socket.
-    #[must_use]
-    pub fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Systemd(fd) | Self::Bound { fd, .. } => fd.as_fd(),
-        }
-    }
-
-    /// Returns the filesystem path to unlink on shutdown if this socket was bound directly.
+    /// Returns the path given to [`bind_seqpacket_listener`] if this socket was bound directly.
     #[must_use]
     pub fn bound_path(&self) -> Option<&Path> {
         match self {
             Self::Systemd(_) => None,
             Self::Bound { path, .. } => Some(path.as_path()),
+        }
+    }
+}
+
+/// The directory entry of a socket bound by this process, identified by its inode.
+///
+/// `fstat` on the socket descriptor itself describes an inode of the kernel's internal `sockfs`
+/// instead of this one.
+pub struct BoundSocketEntry {
+    parent_fd: OwnedFd,
+    file_name: OsString,
+    dev: u64,
+    ino: u64,
+}
+
+impl BoundSocketEntry {
+    /// Opens the entry `file_name` in `parent_fd` that `bind` has just created under
+    /// `umask(0o777)`. Returns it along with an `O_PATH` descriptor for the same inode.
+    ///
+    /// Returns `Errno::PERM` if the entry cannot be that socket: it must be a socket owned by the
+    /// effective UID, with mode 0, on the same filesystem as its directory.
+    fn open_new(parent_fd: OwnedFd, file_name: &OsStr) -> io::Result<(Self, OwnedFd)> {
+        let sock_opath = openat(
+            &parent_fd,
+            file_name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let parent_st = fstat(&parent_fd)?;
+        let st = fstat(&sock_opath)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Socket
+            || st.st_dev != parent_st.st_dev
+            || st.st_uid != geteuid().as_raw()
+            || st.st_mode & 0o7777 != 0
+        {
+            return Err(Errno::PERM);
+        }
+        let entry = Self {
+            parent_fd,
+            file_name: file_name.to_owned(),
+            dev: st.st_dev,
+            ino: st.st_ino,
+        };
+        Ok((entry, sock_opath))
+    }
+
+    /// Removes the entry, unless it has been replaced by another file.
+    ///
+    /// The listening socket must still be open. It keeps the inode in use, so that no replacement
+    /// can have the same inode number.
+    fn unlink_if_unchanged(&self) {
+        let Ok(st) = statat(&self.parent_fd, &self.file_name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return;
+        };
+        if FileType::from_raw_mode(st.st_mode) == FileType::Socket
+            && (st.st_dev, st.st_ino) == (self.dev, self.ino)
+        {
+            let _ = unlinkat(&self.parent_fd, &self.file_name, AtFlags::empty());
         }
     }
 }
@@ -74,29 +130,58 @@ impl Drop for UmaskGuard {
     }
 }
 
+/// Splits a socket path into its directory and file name, without normalizing either.
+///
+/// Returns `Errno::INVAL` if the last component is empty, `.` or `..`.
+fn split_socket_path(path: &Path) -> io::Result<(&Path, &OsStr)> {
+    let bytes = path.as_os_str().as_bytes();
+    let (parent, name) = match bytes.iter().rposition(|&b| b == b'/') {
+        Some(0) => (&b"/"[..], &bytes[1..]),
+        Some(slash) => (&bytes[..slash], &bytes[slash + 1..]),
+        None => (&b"."[..], bytes),
+    };
+    if matches!(name, b"" | b"." | b"..") {
+        return Err(Errno::INVAL);
+    }
+    Ok((
+        Path::new(OsStr::from_bytes(parent)),
+        OsStr::from_bytes(name),
+    ))
+}
+
 /// Binds a non-blocking, close-on-exec `AF_UNIX` `SOCK_SEQPACKET` listening socket at `path`
 /// and applies `mode` (e.g. `0o666`).
 ///
+/// The directory of `path` must pass [`validate_safe_dir_chain`] for the effective UID, so that
+/// only this user and root can replace the socket. Otherwise returns `Errno::PERM`.
+///
 /// Creates the socket with mode `0o000` (via a scoped `umask(0o777)` RAII guard) and calls
-/// `listen()` **before** widening permissions via `chmod(path, mode)`, eliminating both the
-/// permissive-window race and the pre-listen `ECONNREFUSED` race.
+/// `listen()` **before** widening permissions to `mode`, eliminating both the permissive-window
+/// race and the pre-listen `ECONNREFUSED` race.
 ///
 /// If an existing socket file is present at `path`, unlinks it before binding. Refuses to unlink
 /// non-socket entries (regular files, directories, symlinks), failing closed with `EEXIST`.
+///
+/// On failure, removes the new socket file only if it was verified to be the one just bound.
 ///
 /// # Preconditions
 ///
 /// Must be called from a single-threaded process because `umask(2)` is process-global.
 pub fn bind_seqpacket_listener(path: &Path, mode: u32) -> io::Result<ListenerSocket> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(Errno::EXIST);
-            }
-            fs::remove_file(path).map_err(io_error_to_errno)?;
+    let (parent, file_name) = split_socket_path(path)?;
+    let (canonical_parent, parent_fd) = validate_safe_dir_chain(
+        parent,
+        geteuid().as_raw(),
+        OverflowUidPolicy::UnmappedAncestorsOnly,
+    )?;
+
+    match statat(&parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Socket => {
+            unlinkat(&parent_fd, file_name, AtFlags::empty())?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_error_to_errno(e)),
+        Ok(_) => return Err(Errno::EXIST),
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(e),
     }
 
     let fd = socket_with(
@@ -105,28 +190,28 @@ pub fn bind_seqpacket_listener(path: &Path, mode: u32) -> io::Result<ListenerSoc
         SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
         None,
     )?;
-    let addr = SocketAddrUnix::new(path)?;
+    let addr = SocketAddrUnix::new(canonical_parent.join(file_name))?;
     {
         let _umask_guard = UmaskGuard::set(Mode::from_raw_mode(0o777));
         bind(&fd, &addr)?;
     }
 
+    let (entry, sock_opath) = BoundSocketEntry::open_new(parent_fd, file_name)?;
+    // `fchmod` does not accept an `O_PATH` descriptor, but its link in `/proc` leads to the inode
+    // that was just verified.
+    let sock_link = format!("/proc/self/fd/{}", sock_opath.as_raw_fd());
     if let Err(err) =
-        listen(&fd, LISTEN_BACKLOG).and_then(|()| chmod(path, Mode::from_raw_mode(mode)))
+        listen(&fd, LISTEN_BACKLOG).and_then(|()| chmod(sock_link, Mode::from_raw_mode(mode)))
     {
-        let _ = fs::remove_file(path);
+        entry.unlink_if_unchanged();
         return Err(err);
     }
 
     Ok(ListenerSocket::Bound {
         fd,
         path: path.to_path_buf(),
+        entry,
     })
-}
-
-fn io_error_to_errno(err: std::io::Error) -> Errno {
-    err.raw_os_error()
-        .map_or(Errno::IO, Errno::from_raw_os_error)
 }
 
 /// Runtime parameters for [`run_supervisor`].
@@ -173,10 +258,14 @@ struct ActiveWorker {
     killed: bool,
 }
 
-/// RAII cleanup guard for self-bound socket paths, explicitly disarmed inside forked children.
-struct BoundSocketGuard(Option<PathBuf>);
+/// RAII cleanup guard for a self-bound socket, explicitly disarmed inside forked children.
+///
+/// Must be dropped before the listening socket, as [`BoundSocketEntry::unlink_if_unchanged`]
+/// requires.
+struct BoundSocketGuard(Option<BoundSocketEntry>);
 
 impl BoundSocketGuard {
+    /// Closes the descriptor of the directory without unlinking the socket.
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -184,8 +273,8 @@ impl BoundSocketGuard {
 
 impl Drop for BoundSocketGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
+        if let Some(entry) = &self.0 {
+            entry.unlink_if_unchanged();
         }
     }
 }
@@ -527,11 +616,16 @@ pub fn run_supervisor(
         return Err(Errno::INVAL);
     }
 
-    let mut unlink_guard = BoundSocketGuard(listener.bound_path().map(Path::to_path_buf));
+    let (listen_fd, entry) = match listener {
+        ListenerSocket::Systemd(fd) => (fd, None),
+        ListenerSocket::Bound { fd, entry, .. } => (fd, Some(entry)),
+    };
+    // Each forked worker takes and closes these FDs. The parent always keeps them. The guard is
+    // declared after `listener`, so that an early return drops it first.
+    let mut listener = Some(listen_fd);
+    let mut unlink_guard = BoundSocketGuard(entry);
     ignore_sigpipe()?;
-    // Each forked worker takes and closes these two FDs. The parent always keeps them.
     let mut signal_fd = Some(SignalFd::new_supervisor()?);
-    let mut listener = Some(listener);
 
     let mut active_workers: Vec<ActiveWorker> = Vec::with_capacity(opts.max_workers);
     let mut stats = SupervisorStats::default();
@@ -652,14 +746,39 @@ pub fn run_supervisor(
         }
     }
 
-    drop(listener);
+    // `signal_fd` still blocks signals here, so another `SIGTERM` cannot end the process before the
+    // socket is unlinked.
     drop(unlink_guard);
+    drop(listener);
     Ok(stats)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_socket_path_requires_a_plain_file_name() {
+        for (path, parent, name) in [
+            ("/run/d.sock", "/run", "d.sock"),
+            ("/d.sock", "/", "d.sock"),
+            ("d.sock", ".", "d.sock"),
+            ("../x/..d", "../x", "..d"),
+        ] {
+            assert_eq!(
+                split_socket_path(Path::new(path)),
+                Ok((Path::new(parent), OsStr::new(name))),
+                "{path:?}"
+            );
+        }
+        for path in ["", "/", ".", "..", "/run/", "/run/.", "/run/.."] {
+            assert_eq!(
+                split_socket_path(Path::new(path)),
+                Err(Errno::INVAL),
+                "{path:?}"
+            );
+        }
+    }
 
     #[test]
     fn deadline_after_expires_at_once_on_overflow() {

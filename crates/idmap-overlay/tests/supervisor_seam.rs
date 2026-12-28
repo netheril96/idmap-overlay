@@ -12,7 +12,8 @@
 
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread::sleep;
@@ -592,6 +593,108 @@ fn test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore() {
     assert_eq!(fs::read(&reg_path).unwrap(), b"keep");
 }
 
+fn test_bind_seqpacket_listener_rejects_unsafe_parent_and_other_files() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+
+    // Others could replace the socket in these directories, even in the sticky one.
+    for mode in [0o777, 0o770, 0o1777] {
+        let parent = base.join(format!("{mode:o}"));
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            bind_seqpacket_listener(&parent.join("d.sock"), 0o600).err(),
+            Some(Errno::PERM),
+            "{mode:o}"
+        );
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "{mode:o}");
+    }
+
+    // A symlink is rejected even if it leads to a stale socket, and nothing is removed.
+    let target = base.join("target.sock");
+    drop(UnixDatagram::bind(&target).unwrap());
+    let link = base.join("link.sock");
+    symlink(&target, &link).unwrap();
+    let dir = base.join("dir");
+    fs::create_dir(&dir).unwrap();
+    for path in [&link, &dir] {
+        assert_eq!(
+            bind_seqpacket_listener(path, 0o600).err(),
+            Some(Errno::EXIST),
+            "{path:?}"
+        );
+    }
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    let target_type = fs::symlink_metadata(&target).unwrap().file_type();
+    assert!(target_type.is_socket());
+    assert!(dir.is_dir());
+
+    // A symlink to the directory is fine.
+    let dir_link = base.join("dir_link");
+    symlink(&dir, &dir_link).unwrap();
+    let _listener = bind_seqpacket_listener(&dir_link.join("d.sock"), 0o640).unwrap();
+    let meta = fs::symlink_metadata(dir.join("d.sock")).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+}
+
+/// Returns whether this process has a descriptor open for the directory `dir`.
+fn has_open_dir(dir: &Path) -> bool {
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .any(|fd| fs::read_link(fd.unwrap().path()).is_ok_and(|target| target == dir))
+}
+
+fn test_supervisor_unlinks_only_the_socket_it_bound() {
+    type Replace = fn(&Path);
+    let cases: [(&str, Option<Replace>); 3] = [
+        ("unchanged", None),
+        ("file", Some(|path| fs::write(path, b"keep").unwrap())),
+        (
+            "socket",
+            Some(|path| drop(UnixDatagram::bind(path).unwrap())),
+        ),
+    ];
+    for (name, replace) in cases {
+        let tmp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        let sock_path = dir.join("d.sock");
+        let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
+        assert!(has_open_dir(&dir));
+
+        let sup_pid = fork_process(|| {
+            let opts = SupervisorOptions {
+                max_workers: 1,
+                worker_timeout: Duration::from_secs(5),
+                shutdown_grace: Duration::from_secs(2),
+            };
+            let mut handler = |cfd: OwnedFd| -> i32 {
+                let reply: &[u8] = if has_open_dir(&dir) { b"leak" } else { b"ok" };
+                send_with_fds(&cfd, reply, &[]).unwrap();
+                0
+            };
+            let _ = run_supervisor(listener, opts, &mut handler).unwrap();
+            0
+        })
+        .unwrap();
+
+        let client = connect_seqpacket(&sock_path);
+        let reply = recv_with_fds(&client, 64, 0);
+
+        let replacement = replace.map(|replace| {
+            fs::remove_file(&sock_path).unwrap();
+            replace(&sock_path);
+            fs::symlink_metadata(&sock_path).unwrap().ino()
+        });
+        kill_process(sup_pid, Signal::TERM).unwrap();
+        wait_child_success(sup_pid);
+        // Checked only now, because a failure must not leave the supervisor running.
+        assert_eq!(reply.unwrap().0, b"ok", "{name}");
+        let left = fs::symlink_metadata(&sock_path).ok().map(|meta| meta.ino());
+        assert_eq!(left, replacement, "{name}");
+    }
+}
+
 /// Backend for workers that must stop before mounting.
 struct DummyBackend;
 
@@ -812,6 +915,8 @@ fn main() {
     test_fork_process_failure_drops_closure_and_keeps_fork_errno();
     test_isolated_username_lookup_requires_privileges_and_reaps_child();
     test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore();
+    test_bind_seqpacket_listener_rejects_unsafe_parent_and_other_files();
+    test_supervisor_unlinks_only_the_socket_it_bound();
     test_backpressure_max_workers_saturation();
     test_sigchld_coalescing_and_zero_zombies();
     test_stalled_worker_sigkill_watchdog();
@@ -819,5 +924,5 @@ fn main() {
     test_mount_worker_disables_dumpable_before_first_receive();
     test_daemon_binary_cli_fail_fast();
     test_daemon_binary_closes_inherited_fds_at_startup();
-    println!("supervisor_seam: all 11 single-threaded supervisor/daemon tests passed");
+    println!("supervisor_seam: all 13 single-threaded supervisor/daemon tests passed");
 }
