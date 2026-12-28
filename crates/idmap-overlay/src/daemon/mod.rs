@@ -70,6 +70,11 @@ pub struct DaemonConfig {
     pub priv_mp: PathBuf,
     pub subuid_path: PathBuf,
     pub subgid_path: PathBuf,
+    /// Whether `--subuid` was given, even with the default path. If so, the file is used whatever
+    /// `/etc/nsswitch.conf` says.
+    pub subuid_explicit: bool,
+    /// Like `subuid_explicit`, for `--subgid`.
+    pub subgid_explicit: bool,
     pub max_workers: usize,
     pub worker_timeout: Duration,
     pub io_timeout: Duration,
@@ -321,6 +326,8 @@ impl DaemonConfig {
             socket,
             allow_roots,
             priv_mp: priv_mp.unwrap_or_else(|| PathBuf::from(DEFAULT_PRIV_MP)),
+            subuid_explicit: subuid_path.is_some(),
+            subgid_explicit: subgid_path.is_some(),
             subuid_path: subuid_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SUBUID_PATH)),
             subgid_path: subgid_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SUBGID_PATH)),
             max_workers: max_workers.unwrap_or(DEFAULT_MAX_WORKERS),
@@ -485,6 +492,8 @@ mod tests {
                 priv_mp: PathBuf::from(DEFAULT_PRIV_MP),
                 subuid_path: PathBuf::from(DEFAULT_SUBUID_PATH),
                 subgid_path: PathBuf::from(DEFAULT_SUBGID_PATH),
+                subuid_explicit: false,
+                subgid_explicit: false,
                 max_workers: DEFAULT_MAX_WORKERS,
                 worker_timeout: Duration::from_millis(DEFAULT_WORKER_TIMEOUT_MS),
                 io_timeout: Duration::from_millis(DEFAULT_IO_TIMEOUT_MS),
@@ -532,6 +541,8 @@ mod tests {
                 priv_mp: PathBuf::from("/tmp/mp"),
                 subuid_path: PathBuf::from("/tmp/subuid"),
                 subgid_path: PathBuf::from("/tmp/subgid"),
+                subuid_explicit: true,
+                subgid_explicit: true,
                 max_workers: 32,
                 worker_timeout: Duration::from_millis(2500),
                 io_timeout: Duration::from_millis(1500),
@@ -560,6 +571,27 @@ mod tests {
         assert_eq!(cfg.worker_timeout, Duration::from_millis(100));
         assert_eq!(cfg.io_timeout, Duration::from_millis(100));
         assert_eq!(cfg.socket_mode, 0o600);
+    }
+
+    #[test]
+    fn parse_records_which_subid_flags_were_given_even_with_default_paths() {
+        for (args, want) in [
+            (&[][..], (false, false)),
+            (&["--subuid", DEFAULT_SUBUID_PATH], (true, false)),
+            (&["--subgid", DEFAULT_SUBGID_PATH], (false, true)),
+            (
+                &["--subuid=/etc/subuid", "--subgid=/etc/subgid"],
+                (true, true),
+            ),
+        ] {
+            let args = [&["--allow-root", "/home"], args].concat();
+            let DaemonCommand::Run(cfg) = DaemonConfig::parse(&args).unwrap() else {
+                panic!("expected Run");
+            };
+            assert_eq!((cfg.subuid_explicit, cfg.subgid_explicit), want, "{args:?}");
+            assert_eq!(cfg.subuid_path, Path::new(DEFAULT_SUBUID_PATH));
+            assert_eq!(cfg.subgid_path, Path::new(DEFAULT_SUBGID_PATH));
+        }
     }
 
     #[test]

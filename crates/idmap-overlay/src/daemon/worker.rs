@@ -27,7 +27,7 @@ use idmap_overlay_core::proc_status::{parse_proc_status, verify_ns_bracket, veri
 use idmap_overlay_core::proto::{
     MAX_REQUEST_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
 };
-use idmap_overlay_core::subid::{AllowedRanges, parse_subid_ranges};
+use idmap_overlay_core::subid::{AllowedRanges, nsswitch_allows_subid_files, parse_subid_ranges};
 use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
 use rustix::io::Errno;
 
@@ -65,7 +65,10 @@ const BACKING_TREE_OPEN_FLAGS: OpenTreeFlags = OpenTreeFlags::OPEN_TREE_CLONE
 /// Symlinks inside the resulting overlay still resolve, since that mount carries its own flags.
 const BACKING_TREE_MOUNT_ATTRS: MountAttrIdmap = MountAttrIdmap::IDMAP_NOSUID_NODEV_NOSYMFOLLOW;
 
-/// Maximum size of `/etc/subuid` and `/etc/subgid`.
+/// File that selects the source of subordinate IDs, among others.
+const NSSWITCH_PATH: &str = "/etc/nsswitch.conf";
+
+/// Maximum size of `/etc/subuid`, `/etc/subgid`, and `/etc/nsswitch.conf`.
 const MAX_POLICY_FILE_BYTES: usize = 1024 * 1024;
 
 /// Maximum length of a line written by [`write_audit_log_line`], without the final newline.
@@ -76,6 +79,10 @@ pub struct MountWorker<B: LayerConfigBackend> {
     pub allow_roots: Vec<AllowRoot>,
     pub subuid_path: PathBuf,
     pub subgid_path: PathBuf,
+    /// Use `subuid_path` only if `/etc/nsswitch.conf` permits local subordinate ID files.
+    pub check_nsswitch_subuid: bool,
+    /// Like `check_nsswitch_subuid`, for `subgid_path`.
+    pub check_nsswitch_subgid: bool,
     pub io_timeout: Duration,
     pub backend: B,
 }
@@ -256,6 +263,42 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<String> {
         ));
     }
     String::from_utf8(content).map_err(|e| io::Error::new(ErrorKind::InvalidData, e.utf8_error()))
+}
+
+/// Checks that the `nsswitch.conf` file at `path` permits using local subordinate ID files, if
+/// either of them depends on it. A missing file permits them. One that cannot be read, is
+/// malformed, or names another source does not.
+fn check_nsswitch(
+    check_subuid: bool,
+    check_subgid: bool,
+    path: &Path,
+) -> Result<(), WorkerOutcome> {
+    if !check_subuid && !check_subgid {
+        return Ok(());
+    }
+    let content = match read_bounded_file(path, MAX_POLICY_FILE_BYTES) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(WorkerOutcome::err_with_detail(
+                io_err_to_errno(&e),
+                "failed to read nsswitch.conf",
+                format_args!("failed to read '{}': {e}", path.display()),
+            ));
+        }
+    };
+    if nsswitch_allows_subid_files(&content) {
+        return Ok(());
+    }
+    Err(WorkerOutcome::err_with_detail(
+        Errno::PERM,
+        "local subid files are not enabled in nsswitch.conf",
+        format_args!(
+            "'{}' is malformed or its 'subid:' line does not start with 'files'; pass --subuid and \
+             --subgid to use local files anyway",
+            path.display()
+        ),
+    ))
 }
 
 /// Reads the IDs that `/etc/subuid` or `/etc/subgid`, called `kind` in errors, allows the user
@@ -857,6 +900,11 @@ impl<B: LayerConfigBackend> MountWorker<B> {
             .map_err(|e| WorkerOutcome::err(e, "username lookup failed"))?;
 
         audit.stage = "subid";
+        check_nsswitch(
+            self.check_nsswitch_subuid,
+            self.check_nsswitch_subgid,
+            Path::new(NSSWITCH_PATH),
+        )?;
         // Per subuid(5) & subgid(5), BOTH files are keyed strictly by `HostUid(peer.uid)`.
         let username = username.as_deref();
         let allowed_u =
@@ -1129,6 +1177,8 @@ mod tests {
             allow_roots: Vec::new(),
             subuid_path: PathBuf::from("/nonexistent-subuid"),
             subgid_path: PathBuf::from("/nonexistent-subgid"),
+            check_nsswitch_subuid: false,
+            check_nsswitch_subgid: false,
             io_timeout: Duration::from_secs(2),
             backend: DummyBackend,
         }
@@ -1463,6 +1513,73 @@ mod tests {
             file.display()
         );
         assert_eq!(detail, Some(want));
+    }
+
+    #[test]
+    fn nsswitch_is_checked_if_either_subid_file_depends_on_it() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("nsswitch.conf");
+        let either = [(true, true), (true, false), (false, true)];
+
+        for (check_subuid, check_subgid) in either {
+            let check = || check_nsswitch(check_subuid, check_subgid, &file);
+            let _ = fs::remove_file(&file);
+            assert!(check().is_ok(), "missing file");
+
+            for content in ["", "passwd: sss\n", "subid: files\n", "subid: files sss\n"] {
+                fs::write(&file, content).unwrap();
+                assert!(check().is_ok(), "{content:?}");
+            }
+            for content in [
+                "subid: sss\n",
+                "subid: sss files\n",
+                "subid:\n",
+                "subid: files\nsubid: files\n",
+                "no colon\n",
+            ] {
+                fs::write(&file, content).unwrap();
+                let (errno, message, detail) = error_parts(check().unwrap_err());
+                assert_eq!(errno, Errno::PERM, "{content:?}");
+                assert_eq!(
+                    message,
+                    "local subid files are not enabled in nsswitch.conf"
+                );
+                let detail = detail.unwrap();
+                assert!(
+                    detail.starts_with(&format!("'{}' ", file.display())),
+                    "{detail}"
+                );
+                assert!(detail.contains("--subuid"), "{detail}");
+            }
+        }
+
+        // Not read at all if both files were given explicitly.
+        fs::write(&file, "subid: sss\n").unwrap();
+        assert!(check_nsswitch(false, false, &file).is_ok());
+        assert!(check_nsswitch(false, false, tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn unreadable_nsswitch_rejects_the_request() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("nsswitch.conf");
+        let check = |path: &Path, want_errno, want_cause: &str| {
+            let (errno, message, detail) =
+                error_parts(check_nsswitch(true, true, path).unwrap_err());
+            assert_eq!(errno, want_errno);
+            assert_eq!(message, "failed to read nsswitch.conf");
+            let want = format!("failed to read '{}': {want_cause}", path.display());
+            assert!(detail.as_ref().unwrap().starts_with(&want), "{detail:?}");
+        };
+
+        // Reading a directory fails.
+        check(tmp.path(), Errno::ISDIR, "Is a directory");
+        fs::write(&file, b"subid: files\n#\xff").unwrap();
+        check(&file, Errno::IO, "invalid utf-8");
+        fs::write(&file, "#".repeat(MAX_POLICY_FILE_BYTES + 1)).unwrap();
+        check(&file, Errno::FBIG, "file is larger than 1048576 bytes");
+        fs::write(&file, "#".repeat(MAX_POLICY_FILE_BYTES)).unwrap();
+        assert!(check_nsswitch(true, true, &file).is_ok());
     }
 
     #[test]

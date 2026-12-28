@@ -75,6 +75,14 @@ For each axis (UID and GID independently):
   - If an axis is omitted while the other is present (single-axis idmap), `compose_idmap` handles `req_maps.is_empty()` by composing the identity map over the domain of $f_P$.
 - **$A \subseteq \text{Host} \setminus \{0\}$** — the host IDs authorized for this peer:
   - Always includes the peer's own `(cred.uid, cred.gid)` (provided `cred.uid != 0`), plus all ranges from `/etc/subuid` and `/etc/subgid` matching `cred.uid` (by numeric UID or `getpwuid_r(cred.uid)` username).
+    - A numeric key must be the canonical decimal UID (`1001`, not `01001`).
+    - A username that is empty, all digits, `root`, or contains `:` is ignored, leaving only the numeric key.
+  - These files are used by default only if `/etc/nsswitch.conf` selects them (`nsswitch_allows_subid_files`). Otherwise every request is rejected with `EPERM`, since the files may be stale:
+    - `files` must be the **first** source on the only `subid:` line (the name `subid` is case-insensitive). `libsubid` uses a single source rather than a fallback chain, so `subid: sss files` means `sss`.
+    - A missing file or `subid:` line means `files`.
+    - An unreadable, malformed, or ambiguous file (such as two `subid:` lines) is an error. An empty `subid:` line, or a source whose `libsubid` plugin is not installed, is rejected too. This is deliberately stricter than `libsubid`, which falls back to `files` in the last two cases.
+    - `--subuid` and `--subgid` override this, even when set to `/etc/subuid` and `/etc/subgid`. If only one is given, `nsswitch.conf` is still checked for the other.
+  - `/etc/subuid`, `/etc/subgid`, and `/etc/nsswitch.conf` may each be at most 1 MiB.
   - **Important**: `/etc/subgid` is keyed by **`cred.uid`** (the user's identity), never by `cred.gid`, matching `shadow-utils` / `newgidmap(1)`.
   - **Host ID `0` is unconditionally stripped and forbidden** on both mapped and identity axes.
 
@@ -132,7 +140,7 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
    - Read `/proc/<pid>/{uid_map,gid_map,status}` between two `pidfd_is_alive(&pidfd)` checks to eliminate PID-reuse races, and between two openings of the peer's user and mount namespaces (`PIDFD_GET_USER_NAMESPACE`, `PIDFD_GET_MNT_NAMESPACE`). Both openings must give the same namespaces (`st_dev`, `st_ino`), so the maps and capabilities belong to the returned `peer_uns_fd`.
    - Reject a peer in the daemon's own user namespace (`/proc/self/ns/user`), whose effective UID is no longer `cred.uid`, or whose `CapEff` lacks any of `REQUIRED_PEER_CAPS` (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SETGID`, `CAP_SETUID`, `CAP_SYS_ADMIN`). `NoNewPrivs` is allowed, since rootless Podman can run with it.
    - Get the unique ID of the peer's mount namespace (`NS_GET_MNTNS_ID`) for the mount checks below.
-   - Parse `/etc/subuid` and `/etc/subgid` (keyed by `cred.uid` + optional `getpwuid_r(cred.uid)` username), compose `U_map` UID & GID maps, and compute `WorkerPauseCreds { uid, gid, caps_mask }`, where `caps_mask` is the peer's `CapEff`.
+   - Check `/etc/nsswitch.conf` unless both `--subuid` and `--subgid` were given, then parse `/etc/subuid` and `/etc/subgid` (keyed by `cred.uid` + optional `getpwuid_r(cred.uid)` username), compose `U_map` UID & GID maps, and compute `WorkerPauseCreds { uid, gid, caps_mask }`, where `caps_mask` is the peer's `CapEff`.
 4. Validate every received layer FD:
    - Before any other access, look up the mount of **every** FD in the peer's mount namespace (`statx(STATX_MNT_ID_UNIQUE)` + `statmount`), and require `ext4`, `xfs`, `btrfs`, `tmpfs`, or `zfs`. This does not contact a FUSE server. `upperdir` and `workdir` must be on the same mount, and it must not be read-only.
    - `fstat(fd)`: must be `S_ISDIR`, `st_nlink > 0`, same `st_dev` across all layer FDs, and `(st_uid, st_gid) ∈ allowed`.

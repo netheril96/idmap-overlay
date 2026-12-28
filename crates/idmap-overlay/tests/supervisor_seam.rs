@@ -597,6 +597,8 @@ fn test_mount_worker_disables_dumpable_before_first_receive() {
             allow_roots: Vec::new(),
             subuid_path: PathBuf::from("/nonexistent-subuid"),
             subgid_path: PathBuf::from("/nonexistent-subgid"),
+            check_nsswitch_subuid: false,
+            check_nsswitch_subgid: false,
             io_timeout: Duration::from_secs(2),
             backend: DummyBackend,
         };

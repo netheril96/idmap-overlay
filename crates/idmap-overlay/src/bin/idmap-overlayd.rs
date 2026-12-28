@@ -114,6 +114,8 @@ fn main() -> ExitCode {
         allow_roots,
         subuid_path: cfg.subuid_path,
         subgid_path: cfg.subgid_path,
+        check_nsswitch_subuid: !cfg.subuid_explicit,
+        check_nsswitch_subgid: !cfg.subgid_explicit,
         io_timeout: cfg.io_timeout,
         backend,
     };
