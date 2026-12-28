@@ -2,7 +2,8 @@ use std::error::Error;
 use std::fmt::{self, Write as _};
 
 use crate::ids::{
-    ContainerId, HostId, MAX_USERNS_EXTENTS, PauseId, PodmanMapExtent, RangeError, UserNsExtent,
+    ContainerId, HostId, IdDomain, MAX_USERNS_EXTENTS, PauseId, PodmanMapExtent, RangeError,
+    UserNsExtent,
 };
 use crate::proc_map::UserNsMap;
 use crate::subid::AllowedRanges;
@@ -21,21 +22,22 @@ pub enum ComposeError {
     UnauthorizedInsideRange { start: u32, len: u32 },
     /// An emitted `outside` host ID range is not covered by the peer's allowed ranges.
     UnauthorizedOutsideRange { start: u32, len: u32 },
-    /// Emitted extents overlapped on their `inside` host ID intervals (non-bijective).
+    /// `req_maps` overlapped on container IDs, or emitted extents on `inside` host IDs.
     OverlappingInside {
         first_start: u32,
         first_len: u32,
         second_start: u32,
         second_len: u32,
     },
-    /// Emitted extents overlapped on their `outside` host ID intervals (non-bijective).
+    /// `req_maps` overlapped on pause IDs, or emitted extents on `outside` host IDs.
     OverlappingOutside {
         first_start: u32,
         first_len: u32,
         second_start: u32,
         second_len: u32,
     },
-    /// Coalesced mapping exceeded Linux's hard limit of `MAX_USERNS_EXTENTS` (340) extents.
+    /// `req_maps` or the coalesced mapping exceeded Linux's hard limit of `MAX_USERNS_EXTENTS`
+    /// (340) extents.
     TooManyExtents { count: usize, max: usize },
     /// Range invariant error while constructing an extent.
     InvalidRange(RangeError),
@@ -68,7 +70,7 @@ impl fmt::Display for ComposeError {
                 second_len,
             } => write!(
                 f,
-                "overlapping composed inside host intervals [{first_start}, {first_start}+{first_len}) and [{second_start}, {second_start}+{second_len})"
+                "overlapping ID map inside intervals [{first_start}, {first_start}+{first_len}) and [{second_start}, {second_start}+{second_len})"
             ),
             Self::OverlappingOutside {
                 first_start,
@@ -77,10 +79,10 @@ impl fmt::Display for ComposeError {
                 second_len,
             } => write!(
                 f,
-                "overlapping composed outside host intervals [{first_start}, {first_start}+{first_len}) and [{second_start}, {second_start}+{second_len})"
+                "overlapping ID map outside intervals [{first_start}, {first_start}+{first_len}) and [{second_start}, {second_start}+{second_len})"
             ),
             Self::TooManyExtents { count, max } => {
-                write!(f, "composed ID map has {count} extents (max {max})")
+                write!(f, "ID map has {count} extents (max {max})")
             }
             Self::InvalidRange(err) => write!(f, "{err}"),
         }
@@ -153,12 +155,71 @@ impl<H: HostId> ComposedIdMap<H> {
     }
 }
 
+/// Rejects more than `MAX_USERNS_EXTENTS` requested extents, or extents that overlap on container
+/// or pause IDs.
+fn validate_req_maps<C, P>(req_maps: &[PodmanMapExtent<C, P>]) -> Result<(), ComposeError>
+where
+    C: ContainerId,
+    P: PauseId<Axis = C::Axis>,
+{
+    // Check the count first so an oversized slice is never copied or sorted.
+    if req_maps.len() > MAX_USERNS_EXTENTS {
+        return Err(ComposeError::TooManyExtents {
+            count: req_maps.len(),
+            max: MAX_USERNS_EXTENTS,
+        });
+    }
+    let mut extents = req_maps
+        .iter()
+        .map(|req| UserNsExtent::new(req.ctr_start(), req.pause_start(), req.len()))
+        .collect::<Result<Vec<_>, _>>()?;
+    sort_and_verify_disjoint(&mut extents)
+}
+
+/// Sorts `extents` by `inside` and verifies that both the `inside` and the `outside` intervals are
+/// pairwise disjoint.
+fn sort_and_verify_disjoint<I, O>(extents: &mut [UserNsExtent<I, O>]) -> Result<(), ComposeError>
+where
+    I: IdDomain,
+    O: IdDomain<Axis = I::Axis>,
+{
+    extents.sort_unstable_by_key(|e| (e.inside().raw(), e.len()));
+    for pair in extents.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.inside_end_exclusive() > u64::from(b.inside().raw()) {
+            return Err(ComposeError::OverlappingInside {
+                first_start: a.inside().raw(),
+                first_len: a.len(),
+                second_start: b.inside().raw(),
+                second_len: b.len(),
+            });
+        }
+    }
+
+    let mut by_outside = extents.to_vec();
+    by_outside.sort_unstable_by_key(|e| (e.outside().raw(), e.len()));
+    for pair in by_outside.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.outside_end_exclusive() > u64::from(b.outside().raw()) {
+            return Err(ComposeError::OverlappingOutside {
+                first_start: a.outside().raw(),
+                first_len: a.len(),
+                second_start: b.outside().raw(),
+                second_len: b.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Composes the peer's pause userns map `f_P: P -> H` with Podman's requested container-to-pause
 /// map `g: C -> P'` into a `MOUNT_ATTR_IDMAP` host-to-host userns map (`inside = f_P(I)` ->
 /// `outside = f_P(g(I))`).
 ///
 /// - When `req_maps` is empty (single-axis omitted map), composes identity over `peer_map`
 ///   (`inside = f_P(P)` -> `outside = f_P(P)`).
+/// - Rejects `req_maps` with more than `MAX_USERNS_EXTENTS` (340) extents, even if they would
+///   coalesce, or with overlapping container or pause intervals, before composing anything.
 /// - Unconditionally forbids host ID `0` in both `inside` and `outside` of every extent,
 ///   even if `allowed` includes `0`.
 /// - Verifies every emitted `inside` and `outside` range is covered by `allowed`.
@@ -183,6 +244,7 @@ where
             raw_extents.push(UserNsExtent::new(ext.outside(), ext.outside(), ext.len())?);
         }
     } else {
+        validate_req_maps(req_maps)?;
         for req in req_maps {
             let mut rem = req.len();
             // On disk, image ID `I` was extracted in U1 with pause ID `I`.
@@ -238,34 +300,9 @@ where
         }
     }
 
-    // Sort by `inside` and verify inside disjointness.
-    raw_extents.sort_unstable_by_key(|e| (e.inside().raw(), e.len()));
-    for pair in raw_extents.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if a.inside_end_exclusive() > u64::from(b.inside().raw()) {
-            return Err(ComposeError::OverlappingInside {
-                first_start: a.inside().raw(),
-                first_len: a.len(),
-                second_start: b.inside().raw(),
-                second_len: b.len(),
-            });
-        }
-    }
-
-    // Verify outside disjointness (bijection).
-    let mut by_outside = raw_extents.clone();
-    by_outside.sort_unstable_by_key(|e| (e.outside().raw(), e.len()));
-    for pair in by_outside.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if a.outside_end_exclusive() > u64::from(b.outside().raw()) {
-            return Err(ComposeError::OverlappingOutside {
-                first_start: a.outside().raw(),
-                first_len: a.len(),
-                second_start: b.outside().raw(),
-                second_len: b.len(),
-            });
-        }
-    }
+    // Cannot fail while `peer_map` and `req_maps` are both bijective; kept as defense in depth. The
+    // coalescing below relies on the resulting `inside` order.
+    sort_and_verify_disjoint(&mut raw_extents)?;
 
     // Coalesce adjacent contiguous segments before enforcing the 340-extent cap.
     let mut coalesced: Vec<UserNsExtent<H, H>> = Vec::with_capacity(raw_extents.len());
@@ -565,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_allowed_ranges_unmapped_ids_and_bijection() {
+    fn enforces_allowed_ranges_and_unmapped_ids() {
         let peer_map = ext_peer_uid_map();
         let restricted_allowed =
             AllowedRanges::from_ranges(vec![IdRange::new(HostUid(165536), 100).unwrap()]);
@@ -609,65 +646,151 @@ mod tests {
             choose_worker_pause_id(&peer_map, &req_bad_dst),
             Err(ComposeError::UnmappedTargetPauseId { id: 70000 })
         );
-
-        // Overlapping inside in req_maps
-        let req_overlap_in = [
-            PodmanMapExtent::new(ContainerUid(1), PauseUid(10), 5).unwrap(),
-            PodmanMapExtent::new(ContainerUid(5), PauseUid(20), 5).unwrap(),
-        ];
-        assert!(matches!(
-            compose_idmap(&peer_map, &req_overlap_in, &full_allowed),
-            Err(ComposeError::OverlappingInside { .. })
-        ));
-
-        // Overlapping outside in req_maps
-        let req_overlap_out = [
-            PodmanMapExtent::new(ContainerUid(1), PauseUid(10), 5).unwrap(),
-            PodmanMapExtent::new(ContainerUid(10), PauseUid(14), 5).unwrap(),
-        ];
-        assert!(matches!(
-            compose_idmap(&peer_map, &req_overlap_out, &full_allowed),
-            Err(ComposeError::OverlappingOutside { .. })
-        ));
     }
 
     #[test]
-    fn enforces_340_extent_limit_after_coalescing() {
-        let peer_map = parse_proc_idmap::<PauseUid, HostUid>("0 100000 10000\n").unwrap();
-        let allowed =
-            AllowedRanges::from_ranges(vec![IdRange::new(HostUid(100000), 10000).unwrap()]);
+    fn rejects_overlapping_req_maps_before_splitting() {
+        // Only pause ID 0 is mapped, so reaching the splitting loop would fail as unmapped instead.
+        let peer_map = parse_proc_idmap::<PauseUid, HostUid>("0 1001 1\n").unwrap();
+        let allowed = ext_allowed_uids();
+        let inside =
+            |first_start, first_len, second_start, second_len| ComposeError::OverlappingInside {
+                first_start,
+                first_len,
+                second_start,
+                second_len,
+            };
+        let outside =
+            |first_start, first_len, second_start, second_len| ComposeError::OverlappingOutside {
+                first_start,
+                first_len,
+                second_start,
+                second_len,
+            };
 
-        // Exactly 340 non-coalescable extents (gaps of 1 between each) -> PASSES
-        let req_340: Vec<_> = (0..MAX_USERNS_EXTENTS)
-            .map(|i| {
-                let p = (i as u32) * 2;
-                PodmanMapExtent::new(ContainerUid(p), PauseUid(p), 1).unwrap()
+        // Each request is a list of (container start, pause start, len).
+        type Triples = &'static [(u32, u32, u32)];
+        let cases: [(&str, Triples, ComposeError); 8] = [
+            (
+                "container partial",
+                &[(10, 100, 5), (14, 200, 5)],
+                inside(10, 5, 14, 5),
+            ),
+            (
+                "container contained",
+                &[(10, 100, 9), (12, 200, 2)],
+                inside(10, 9, 12, 2),
+            ),
+            (
+                "container unsorted, not neighbours in the request",
+                &[(14, 200, 5), (50, 300, 5), (10, 100, 5)],
+                inside(10, 5, 14, 5),
+            ),
+            (
+                "exact duplicate",
+                &[(10, 100, 5), (10, 100, 5)],
+                inside(10, 5, 10, 5),
+            ),
+            (
+                "pause partial",
+                &[(10, 100, 5), (20, 104, 5)],
+                outside(100, 5, 104, 5),
+            ),
+            (
+                "pause contained",
+                &[(10, 100, 9), (20, 102, 2)],
+                outside(100, 9, 102, 2),
+            ),
+            (
+                "pause unsorted, not neighbours in the request",
+                &[(10, 104, 5), (20, 300, 5), (30, 100, 5)],
+                outside(100, 5, 104, 5),
+            ),
+            (
+                "pause duplicate",
+                &[(10, 100, 5), (20, 100, 5)],
+                outside(100, 5, 100, 5),
+            ),
+        ];
+        for (label, triples, expected) in cases {
+            let req_maps: Vec<_> = triples
+                .iter()
+                .map(|&(c, p, len)| {
+                    PodmanMapExtent::new(ContainerUid(c), PauseUid(p), len).unwrap()
+                })
+                .collect();
+            assert_eq!(
+                compose_idmap(&peer_map, &req_maps, &allowed),
+                Err(expected),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_req_maps_before_any_other_check() {
+        // Every extent is unmapped and a duplicate, so any later check would report that instead.
+        let peer_map = parse_proc_idmap::<PauseUid, HostUid>("0 1001 1\n").unwrap();
+        let extent = PodmanMapExtent::new(ContainerUid(10), PauseUid(100), 1).unwrap();
+        assert_eq!(
+            compose_idmap(
+                &peer_map,
+                &vec![extent; MAX_USERNS_EXTENTS + 1],
+                &ext_allowed_uids()
+            ),
+            Err(ComposeError::TooManyExtents {
+                count: MAX_USERNS_EXTENTS + 1,
+                max: MAX_USERNS_EXTENTS,
             })
-            .collect();
-        let ok = compose_idmap(&peer_map, &req_340, &allowed).unwrap();
+        );
+    }
+
+    #[test]
+    fn enforces_340_extent_limit_after_splitting_and_coalescing() {
+        let single = |id| PodmanMapExtent::new(ContainerUid(id), PauseUid(id), 1).unwrap();
+
+        // Host IDs jump at pause ID 10, so the request spanning it splits into two extents that
+        // cannot coalesce. The other requests have gaps between them and stay separate.
+        let gapped_peer =
+            parse_proc_idmap::<PauseUid, HostUid>("0 100000 10\n10 200000 10000\n").unwrap();
+        let gapped_allowed = AllowedRanges::from_ranges(vec![
+            IdRange::new(HostUid(100_000), 10).unwrap(),
+            IdRange::new(HostUid(200_000), 10_000).unwrap(),
+        ]);
+        let mut req_maps = vec![PodmanMapExtent::new(ContainerUid(5), PauseUid(5), 10).unwrap()];
+        req_maps.extend((0..MAX_USERNS_EXTENTS as u32 - 2).map(|i| single(20 + i * 2)));
+
+        // 339 requests -> 340 extents
+        let ok = compose_idmap(&gapped_peer, &req_maps, &gapped_allowed).unwrap();
         assert_eq!(ok.extents().len(), MAX_USERNS_EXTENTS);
 
-        // 341 non-coalescable extents -> FAILS
-        let mut req_341 = req_340;
-        let p = (MAX_USERNS_EXTENTS as u32) * 2;
-        req_341.push(PodmanMapExtent::new(ContainerUid(p), PauseUid(p), 1).unwrap());
+        // 340 requests -> 341 extents
+        req_maps.push(single(5000));
+        assert_eq!(req_maps.len(), MAX_USERNS_EXTENTS);
         assert_eq!(
-            compose_idmap(&peer_map, &req_341, &allowed),
+            compose_idmap(&gapped_peer, &req_maps, &gapped_allowed),
             Err(ComposeError::TooManyExtents {
                 count: MAX_USERNS_EXTENTS + 1,
                 max: MAX_USERNS_EXTENTS,
             })
         );
 
-        // 400 unmerged contiguous pieces (in reversed order!) coalesce down to 1 extent -> PASSES
-        let req_400_coalescable: Vec<_> = (0..400u32)
+        // 340 adjacent requests (in reversed order!), one split at pause ID 10 -> 341 extents that
+        // coalesce to 1, because host IDs are contiguous across the split.
+        let contiguous_peer =
+            parse_proc_idmap::<PauseUid, HostUid>("0 100000 10\n10 100010 9990\n").unwrap();
+        let contiguous_allowed =
+            AllowedRanges::from_ranges(vec![IdRange::new(HostUid(100_000), 10_000).unwrap()]);
+        let adjacent: Vec<_> = (0..MAX_USERNS_EXTENTS as u32)
             .rev()
-            .map(|i| PodmanMapExtent::new(ContainerUid(i), PauseUid(i + 500), 1).unwrap())
+            .map(|i| {
+                PodmanMapExtent::new(ContainerUid(1 + i * 2), PauseUid(1001 + i * 2), 2).unwrap()
+            })
             .collect();
-        let coalesced = compose_idmap(&peer_map, &req_400_coalescable, &allowed).unwrap();
+        let coalesced = compose_idmap(&contiguous_peer, &adjacent, &contiguous_allowed).unwrap();
         assert_eq!(
             coalesced.extents(),
-            &[UserNsExtent::new(HostUid(100000), HostUid(100500), 400).unwrap()]
+            &[UserNsExtent::new(HostUid(100_001), HostUid(101_001), 680).unwrap()]
         );
     }
 
