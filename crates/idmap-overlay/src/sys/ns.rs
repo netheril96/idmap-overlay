@@ -576,7 +576,8 @@ pub fn is_at_secure() -> bool {
 /// Thread-safe lookup of a login username for `uid` via `getpwuid_r(3)` with an automatically
 /// growing buffer on `ERANGE`.
 ///
-/// Returns `Ok(None)` if no `/etc/passwd` entry matches `uid`.
+/// Returns `Ok(None)` if no `/etc/passwd` entry matches `uid`, or if its username is not UTF-8.
+/// Callers can then still identify the user by number.
 #[allow(unsafe_code)]
 pub fn lookup_username_by_uid(uid: HostUid) -> io::Result<Option<String>> {
     let mut buf = vec![0u8; INITIAL_GETPW_BUF_LEN];
@@ -609,8 +610,7 @@ pub fn lookup_username_by_uid(uid: HostUid) -> io::Result<Option<String>> {
             }
             // SAFETY: `pw_name` is non-null and NUL-terminated in `buf`, which stays live here.
             let cstr = unsafe { CStr::from_ptr(pw_name) };
-            let name = cstr.to_str().map_err(|_| Errno::ILSEQ)?;
-            return Ok(Some(name.to_owned()));
+            return Ok(decode_pw_name(cstr.to_bytes()));
         }
 
         if rc == libc::ENOENT && result.is_null() {
@@ -634,6 +634,11 @@ pub fn lookup_username_by_uid(uid: HostUid) -> io::Result<Option<String>> {
 
         return Err(Errno::from_raw_os_error(rc));
     }
+}
+
+/// Decodes a `pw_name`, returning `None` if it is not valid UTF-8.
+fn decode_pw_name(bytes: &[u8]) -> Option<String> {
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -977,6 +982,17 @@ Cpus_allowed_list:\t0-7
 
         let missing = lookup_username_by_uid(HostUid(u32::MAX - 1)).unwrap();
         assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn decode_pw_name_returns_none_for_invalid_utf8() {
+        for name in ["alice", "zoë-名前", ""] {
+            assert_eq!(decode_pw_name(name.as_bytes()).as_deref(), Some(name));
+        }
+        // A lone invalid byte, a truncated multi-byte sequence, and an invalid byte after ASCII.
+        for bytes in [&b"\xff"[..], b"\xe5\x90", b"alice\x80"] {
+            assert_eq!(decode_pw_name(bytes), None, "{bytes:?}");
+        }
     }
 
     #[test]
