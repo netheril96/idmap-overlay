@@ -12,7 +12,8 @@ use std::time::Duration;
 use idmap_overlay_core::compose::{ComposeError, choose_worker_pause_id, compose_idmap};
 use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
 use idmap_overlay_core::mount_policy::{
-    MountPolicyError, MountSummary, check_init_path_mounts, is_allowed_fs_magic,
+    MountPolicyError, MountSummary, check_init_path_mounts, evaluate_peer_layer_mounts,
+    is_allowed_fs_magic,
 };
 use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
 use idmap_overlay_core::path_policy::{
@@ -112,7 +113,9 @@ fn path_policy_errno(err: &PathPolicyError) -> Errno {
 fn mount_policy_errno(err: &MountPolicyError) -> Errno {
     match err {
         MountPolicyError::DisallowedFilesystem { .. } => Errno::PERM,
-        _ => Errno::INVAL,
+        MountPolicyError::ReadOnlyUpperOrWork => Errno::ROFS,
+        MountPolicyError::SplitUpperAndWork => Errno::XDEV,
+        MountPolicyError::InvalidLayerCount { .. } | MountPolicyError::InvalidPath => Errno::INVAL,
     }
 }
 
@@ -349,17 +352,20 @@ fn check_mount_of_fd(
 }
 
 /// Checks that every backing FD is on a mount in the peer's mount namespace `peer_mnt_ns_id`, with
-/// a filesystem in the allowlist.
+/// a filesystem in the allowlist. Returns the mount of each FD, in the same order.
 fn check_backing_filesystems(
     recv_fds: &[OwnedFd],
     peer_mnt_ns_id: u64,
     inspector: &dyn MountInspector,
-) -> Result<(), WorkerOutcome> {
-    for (idx, fd) in recv_fds.iter().enumerate() {
-        let what = format_args!("backing fd {idx}");
-        check_mount_of_fd(fd.as_fd(), what, peer_mnt_ns_id, inspector)?;
-    }
-    Ok(())
+) -> Result<Vec<MountSummary>, WorkerOutcome> {
+    recv_fds
+        .iter()
+        .enumerate()
+        .map(|(idx, fd)| {
+            let what = format_args!("backing fd {idx}");
+            check_mount_of_fd(fd.as_fd(), what, peer_mnt_ns_id, inspector)
+        })
+        .collect()
 }
 
 /// Opens `common_base`, which is `rel_base` beneath `allow_root`, without ever looking up a path on
@@ -420,7 +426,8 @@ fn open_common_base(
 ///
 /// Each FD must be on an allowed filesystem mounted in the peer's mount namespace, be a live
 /// directory on one filesystem owned by an authorized UID and GID, and resolve beneath the returned
-/// common-ancestor FD to the same `(st_dev, st_ino)`.
+/// common-ancestor FD to the same `(st_dev, st_ino)`. In that namespace, `upperdir` and `workdir`
+/// must also share one writable mount.
 fn validate_and_prepare_layers_with(
     req: &MountRequestWire,
     recv_fds: &[OwnedFd],
@@ -432,7 +439,12 @@ fn validate_and_prepare_layers_with(
 ) -> Result<(OwnedFd, ValidatedRelativeLayers), WorkerOutcome> {
     // Must come first and cover every FD: `fstat` on a FUSE filesystem can block on its server,
     // which the peer may control.
-    check_backing_filesystems(recv_fds, peer_mnt_ns_id, inspector)?;
+    let peer_mounts = check_backing_filesystems(recv_fds, peer_mnt_ns_id, inspector)?;
+    // The overlay is created from the daemon's view of the layers, so it would bypass a read-only
+    // mount that the peer's namespace has on `upperdir` or `workdir`.
+    let has_upper_work = matches!(req.mode(), WireOverlayMode::ReadWrite { .. });
+    evaluate_peer_layer_mounts(&peer_mounts, has_upper_work)
+        .map_err(|e| WorkerOutcome::err(mount_policy_errno(&e), format!("peer mounts: {e}")))?;
 
     let mut layer_info: Vec<(Stat, PathBuf)> = Vec::with_capacity(recv_fds.len());
     let mut common_dev: Option<u64> = None;
@@ -1173,12 +1185,16 @@ mod tests {
     }
 
     fn read_only_request(n_lowers: u16) -> MountRequestWire {
+        request(WireOverlayMode::ReadOnly, n_lowers)
+    }
+
+    fn request(mode: WireOverlayMode, n_lowers: u16) -> MountRequestWire {
         let idmaps = IdmapSpec::new(
             vec![PodmanMapExtent::new(ContainerUid(0), PauseUid(1), 1).unwrap()],
             vec![],
         )
         .unwrap();
-        MountRequestWire::new(WireOverlayMode::ReadOnly, n_lowers, idmaps).unwrap()
+        MountRequestWire::new(mode, n_lowers, idmaps).unwrap()
     }
 
     const PEER_MNT_NS_ID: u64 = 7;
@@ -1236,6 +1252,14 @@ mod tests {
                 mnt_point: mnt_point.into(),
             };
             self.mounts.insert((mnt_ns_id, mnt_id), mount);
+            self
+        }
+
+        fn with_read_only(mut self, mnt_ns_id: u64, mnt_id: u64) -> Self {
+            self.mounts
+                .get_mut(&(mnt_ns_id, mnt_id))
+                .unwrap()
+                .is_read_only = true;
             self
         }
 
@@ -1374,6 +1398,99 @@ mod tests {
                 }
                 other => panic!("expected {want_errno:?} error, got: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn upper_and_work_must_share_one_writable_mount_in_the_peer_namespace() {
+        // All on the same filesystem, so that only the peer's mounts differ.
+        const RW: u64 = FakeMountInspector::PEER_MNT_ID;
+        const RO: u64 = 101;
+        const OTHER_RW: u64 = 102;
+        const READ_WRITE: WireOverlayMode = WireOverlayMode::ReadWrite { volatile: false };
+
+        let Some((allowed_u, allowed_g)) = own_allowed_ranges() else {
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        for name in ["d0", "d1", "d2"] {
+            fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        let file = tmp.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+
+        // Requests the layers `fds`, each on the mount with the corresponding ID in the peer's
+        // namespace.
+        let run = |mode, fds: &[OwnedFd], mnt_ids: &[u64]| {
+            let n_lowers = match mode {
+                WireOverlayMode::ReadOnly => fds.len(),
+                WireOverlayMode::ReadWrite { .. } => fds.len() - 2,
+            };
+            let mut inspector = FakeMountInspector::new(EXT4_MAGIC)
+                .with_allow_root(&allow_roots[0], EXT4_MAGIC)
+                .with_mount(PEER_MNT_NS_ID, RO, EXT4_MAGIC, "/ro")
+                .with_read_only(PEER_MNT_NS_ID, RO)
+                .with_mount(PEER_MNT_NS_ID, OTHER_RW, EXT4_MAGIC, "/other");
+            assert_eq!(fds.len(), mnt_ids.len());
+            for (fd, mnt_id) in fds.iter().zip(mnt_ids) {
+                inspector = inspector.with_mnt_id(fd, Ok(*mnt_id));
+            }
+            match validate_and_prepare_layers_with(
+                &request(mode, u16::try_from(n_lowers).unwrap()),
+                fds,
+                &allow_roots,
+                &allowed_u,
+                &allowed_g,
+                PEER_MNT_NS_ID,
+                &inspector,
+            ) {
+                Ok(_) => Ok(()),
+                Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
+                Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
+            }
+        };
+        let open_dirs =
+            || ["d0", "d1", "d2"].map(|name| open_dir_opath(tmp.path().join(name)).unwrap());
+
+        // `fstat` would reject a file as the lowerdir, so these errors came before it.
+        let mut fds = open_dirs();
+        fds[0] = fs::File::open(&file).unwrap().into();
+        for (mnt_ids, want_errno, want) in [
+            (
+                [RW, RO, RW],
+                Errno::ROFS,
+                MountPolicyError::ReadOnlyUpperOrWork,
+            ),
+            (
+                [RW, RW, RO],
+                Errno::ROFS,
+                MountPolicyError::ReadOnlyUpperOrWork,
+            ),
+            (
+                [RW, RW, OTHER_RW],
+                Errno::XDEV,
+                MountPolicyError::SplitUpperAndWork,
+            ),
+        ] {
+            assert_eq!(
+                run(READ_WRITE, &fds, &mnt_ids),
+                Err((want_errno, format!("peer mounts: {want}"))),
+                "{mnt_ids:?}"
+            );
+        }
+
+        // Lowerdirs may be read-only and on any mount, wherever they are in the request.
+        let fds = open_dirs();
+        assert_eq!(run(READ_WRITE, &fds, &[RO, RW, RW]), Ok(()));
+        assert_eq!(run(READ_WRITE, &fds, &[OTHER_RW, RW, RW]), Ok(()));
+        assert_eq!(run(WireOverlayMode::ReadOnly, &fds[..1], &[RO]), Ok(()));
+        for mnt_ids in [[RW, RO, RW], [RW, RW, RO], [RW, RW, OTHER_RW]] {
+            assert_eq!(
+                run(WireOverlayMode::ReadOnly, &fds, &mnt_ids),
+                Ok(()),
+                "{mnt_ids:?}"
+            );
         }
     }
 
