@@ -22,7 +22,7 @@ pub mod whiteout;
 /// Default Unix `SOCK_SEQPACKET` daemon socket path.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/idmap-overlayd.sock";
 
-/// Environment variable overriding [`DEFAULT_SOCKET_PATH`] (must be non-empty if set).
+/// Environment variable overriding [`DEFAULT_SOCKET_PATH`] (must be an absolute path if set).
 pub const ENV_SOCKET_PATH: &str = "IDMAP_OVERLAY_SOCKET";
 
 /// Default client socket receive/send timeout (longer than daemon's 10s watchdog so structured
@@ -98,7 +98,8 @@ impl Error for ClientError {}
 /// Resolves the daemon socket path from an optional `IDMAP_OVERLAY_SOCKET` environment value.
 ///
 /// Fails fast with [`ClientError::InvalidUsage`] (exit code `2`) if the variable is set to an
-/// empty string or contains an embedded NUL byte.
+/// empty string, contains an embedded NUL byte, or is a relative path. The latter would depend on
+/// the current directory, which Podman sets to a directory in its storage.
 pub fn resolve_socket_path_from_env(env_val: Option<&OsStr>) -> Result<PathBuf, ClientError> {
     let Some(val) = env_val else {
         return Ok(PathBuf::from(DEFAULT_SOCKET_PATH));
@@ -114,7 +115,13 @@ pub fn resolve_socket_path_from_env(env_val: Option<&OsStr>) -> Result<PathBuf, 
             "{ENV_SOCKET_PATH} must not contain NUL bytes"
         )));
     }
-    Ok(PathBuf::from(val))
+    let path = PathBuf::from(val);
+    if !path.is_absolute() {
+        return Err(ClientError::InvalidUsage(format!(
+            "{ENV_SOCKET_PATH} must be an absolute path, got {val:?}"
+        )));
+    }
+    Ok(path)
 }
 
 /// Executes `idmap-overlay-client` logic for `args` (`argv[1..]`) and `cfg`.
@@ -170,6 +177,26 @@ mod tests {
         let nul_err =
             resolve_socket_path_from_env(Some(OsStr::from_bytes(b"/tmp/a\0b.sock"))).unwrap_err();
         assert_eq!(nul_err.exit_code(), 2);
+    }
+
+    #[test]
+    fn resolve_socket_path_from_env_rejects_relative_paths_and_escapes_them() {
+        for (val, shown) in [
+            (&b"rel.sock"[..], r#""rel.sock""#),
+            (b"./sock", r#""./sock""#),
+            (b"../sock", r#""../sock""#),
+            (b" /run/a.sock", r#"" /run/a.sock""#),
+            (b"a\x1b[31m\n\xff", r#""a\u{1b}[31m\n\xFF""#),
+        ] {
+            let err = resolve_socket_path_from_env(Some(OsStr::from_bytes(val))).unwrap_err();
+            assert_eq!(
+                err,
+                ClientError::InvalidUsage(format!(
+                    "IDMAP_OVERLAY_SOCKET must be an absolute path, got {shown}"
+                ))
+            );
+            assert_eq!(err.exit_code(), 2);
+        }
     }
 
     #[test]

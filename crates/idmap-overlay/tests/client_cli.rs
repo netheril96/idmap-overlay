@@ -159,18 +159,21 @@ fn invalid_cli_options_and_env_fail_fast_with_exit_code_2() {
         );
     }
 
-    // Empty IDMAP_OVERLAY_SOCKET="" fails fast with exit code 2 even for --version.
-    let empty_env = Command::new(CLIENT_BIN)
-        .arg("--version")
-        .env(ENV_SOCKET_PATH, "")
-        .output()
-        .unwrap();
-    assert_eq!(empty_env.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&empty_env.stderr);
-    assert!(
-        stderr.contains(ENV_SOCKET_PATH),
-        "expected {ENV_SOCKET_PATH} diagnostic, got: {stderr}"
-    );
+    // An empty or relative IDMAP_OVERLAY_SOCKET fails fast with exit code 2 even for --version.
+    for (socket, expected) in [
+        ("", "IDMAP_OVERLAY_SOCKET must not be empty"),
+        ("rel.sock", "IDMAP_OVERLAY_SOCKET must be an absolute path"),
+    ] {
+        let out = Command::new(CLIENT_BIN)
+            .arg("--version")
+            .env(ENV_SOCKET_PATH, socket)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{socket:?}: {stderr}");
+        assert!(stderr.contains(expected), "{socket:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{socket:?}");
+    }
 }
 
 #[test]
