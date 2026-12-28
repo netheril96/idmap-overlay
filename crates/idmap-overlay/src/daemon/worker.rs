@@ -38,6 +38,14 @@ use crate::sys::sock::{
     set_socket_timeouts,
 };
 
+/// Flags for cloning the backing tree from its already verified directory FD.
+///
+/// `AT_NO_AUTOMOUNT` ensures that cloning can never trigger an automount.
+const BACKING_TREE_OPEN_FLAGS: OpenTreeFlags = OpenTreeFlags::OPEN_TREE_CLONE
+    .union(OpenTreeFlags::OPEN_TREE_CLOEXEC)
+    .union(OpenTreeFlags::AT_EMPTY_PATH)
+    .union(OpenTreeFlags::AT_NO_AUTOMOUNT);
+
 /// Attributes set on the cloned backing tree.
 ///
 /// `NOSYMFOLLOW` stops layer path lookups from following symlinks in the peer-writable tree.
@@ -482,14 +490,8 @@ impl<B: LayerConfigBackend> MountWorker<B> {
                 .map_err(|e| WorkerOutcome::err(e, format!("create mapping userns failed: {e}")))?;
 
         // 6. Clone & idmap detached mount tree directly from `base_fd` (zero path re-lookup).
-        let idmap_tfd = open_tree(
-            &base_fd,
-            c"",
-            OpenTreeFlags::OPEN_TREE_CLONE
-                | OpenTreeFlags::OPEN_TREE_CLOEXEC
-                | OpenTreeFlags::AT_EMPTY_PATH,
-        )
-        .map_err(|e| WorkerOutcome::err(e, format!("open_tree(base_fd) failed: {e}")))?;
+        let idmap_tfd = open_tree(&base_fd, c"", BACKING_TREE_OPEN_FLAGS)
+            .map_err(|e| WorkerOutcome::err(e, format!("open_tree(base_fd) failed: {e}")))?;
 
         mount_setattr_idmap(
             &idmap_tfd,
@@ -919,6 +921,16 @@ mod tests {
         assert_eq!(
             message,
             "invalid peer status: process status has no 'CapEff:' line"
+        );
+    }
+
+    #[test]
+    fn backing_tree_open_flags_are_exactly_clone_cloexec_empty_path_no_automount() {
+        // Literal values from Linux `<linux/mount.h>` and `<linux/fcntl.h>`, except that
+        // `OPEN_TREE_CLOEXEC` is `O_CLOEXEC`, which depends on the architecture.
+        assert_eq!(
+            BACKING_TREE_OPEN_FLAGS.bits(),
+            0x1 | OFlags::CLOEXEC.bits() | 0x1000 | 0x800
         );
     }
 
