@@ -74,6 +74,29 @@ impl fmt::Display for ProcStatusError {
 
 impl Error for ProcStatusError {}
 
+/// Error returned when a peer's namespaces fail `verify_ns_bracket`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NsBracketError {
+    /// The peer's user namespace changed between the two readings.
+    UserNsChanged,
+    /// The peer is in the daemon's own user namespace.
+    SameUserNsAsDaemon,
+    /// The peer's mount namespace changed between the two readings.
+    MountNsChanged,
+}
+
+impl fmt::Display for NsBracketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserNsChanged => write!(f, "peer user namespace changed during verification"),
+            Self::SameUserNsAsDaemon => write!(f, "peer is in the daemon's own user namespace"),
+            Self::MountNsChanged => write!(f, "peer mount namespace changed during verification"),
+        }
+    }
+}
+
+impl Error for NsBracketError {}
+
 /// Credentials of a peer process read from `/proc/<pid>/status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerStatus {
@@ -135,6 +158,34 @@ pub fn verify_peer_status(
 #[must_use]
 pub const fn effective_overlay_caps(peer_cap_eff: u64) -> u64 {
     MINIMAL_OVERLAY_CAPS & peer_cap_eff
+}
+
+/// Verifies that a peer stayed in the same user and mount namespaces while its state was read, and
+/// that its user namespace is not the daemon's own (`self_uns`).
+///
+/// Each namespace is identified by the `(st_dev, st_ino)` of its namespace file. `before_*` is
+/// taken before reading the peer's state and `after_*` afterwards.
+///
+/// Callers must keep the `before_*` namespace FDs open until the `after_*` identities have been
+/// obtained. Otherwise the kernel could free a namespace and reuse its inode number for a new one,
+/// making a changed namespace look unchanged.
+pub fn verify_ns_bracket(
+    before_uns: (u64, u64),
+    after_uns: (u64, u64),
+    self_uns: (u64, u64),
+    before_mnt: (u64, u64),
+    after_mnt: (u64, u64),
+) -> Result<(), NsBracketError> {
+    if before_uns != after_uns {
+        return Err(NsBracketError::UserNsChanged);
+    }
+    if before_uns == self_uns {
+        return Err(NsBracketError::SameUserNsAsDaemon);
+    }
+    if before_mnt != after_mnt {
+        return Err(NsBracketError::MountNsChanged);
+    }
+    Ok(())
 }
 
 /// Stores a parsed value, rejecting a repeated `key` or a value that failed to parse (`None`).
@@ -400,6 +451,64 @@ NoNewPrivs:\t1
             (REQUIRED_PEER_CAPS | unrelated, shared),
         ] {
             assert_eq!(effective_overlay_caps(peer), expected, "peer {peer:#x}");
+        }
+    }
+
+    // Namespace identities as `(st_dev, st_ino)`. Real ones share the `nsfs` device number.
+    const PEER_UNS: (u64, u64) = (4, 100);
+    const SELF_UNS: (u64, u64) = (4, 200);
+    const PEER_MNT: (u64, u64) = (4, 300);
+
+    #[test]
+    fn ns_bracket_accepts_unchanged_namespaces_distinct_from_daemon() {
+        // `self_uns` matching only one half of the identity is still a different namespace.
+        for self_uns in [SELF_UNS, (5, PEER_UNS.1)] {
+            assert_eq!(
+                verify_ns_bracket(PEER_UNS, PEER_UNS, self_uns, PEER_MNT, PEER_MNT),
+                Ok(()),
+                "self_uns {self_uns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ns_bracket_rejects_changed_user_ns_first() {
+        for (before, after) in [
+            (PEER_UNS, (5, PEER_UNS.1)),
+            (PEER_UNS, (PEER_UNS.0, 101)),
+            // Entering or leaving the daemon's user namespace is reported as a change.
+            (PEER_UNS, SELF_UNS),
+            (SELF_UNS, PEER_UNS),
+        ] {
+            for after_mnt in [PEER_MNT, (4, 301)] {
+                assert_eq!(
+                    verify_ns_bracket(before, after, SELF_UNS, PEER_MNT, after_mnt),
+                    Err(NsBracketError::UserNsChanged),
+                    "before {before:?}, after {after:?}, after_mnt {after_mnt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns_bracket_rejects_daemon_user_ns_before_changed_mount_ns() {
+        for after_mnt in [PEER_MNT, (4, 301)] {
+            assert_eq!(
+                verify_ns_bracket(SELF_UNS, SELF_UNS, SELF_UNS, PEER_MNT, after_mnt),
+                Err(NsBracketError::SameUserNsAsDaemon),
+                "after_mnt {after_mnt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ns_bracket_rejects_changed_mount_ns() {
+        for after_mnt in [(5, PEER_MNT.1), (PEER_MNT.0, 301)] {
+            assert_eq!(
+                verify_ns_bracket(PEER_UNS, PEER_UNS, SELF_UNS, PEER_MNT, after_mnt),
+                Err(NsBracketError::MountNsChanged),
+                "after_mnt {after_mnt:?}"
+            );
         }
     }
 }
