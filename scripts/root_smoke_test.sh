@@ -9,6 +9,9 @@
 #   IDMAP_OVERLAY_CLIENT_BIN  Path to idmap-overlay-client (default: /usr/local/bin/idmap-overlay-client or ./target/release/idmap-overlay-client)
 #   IDMAP_OVERLAY_SOCKET      Existing live daemon socket to test against (if unset, spawns a temporary smoke daemon)
 #
+# To spawn a daemon, idmap-overlayd must be owned by root and not writable by group or others, because
+# it runs as root. Cargo builds in ./target usually are not, so install the binary first.
+#
 # storage-base-dir (default: the user's home directory) must be writable by the user.
 #
 # Never touches the target user's real ~/.config/containers or ~/.local/share/containers.
@@ -102,6 +105,33 @@ DAEMON_BIN="$(find_bin "${IDMAP_OVERLAYD_BIN:-}" idmap-overlayd)"
 CLIENT_BIN="$(find_bin "${IDMAP_OVERLAY_CLIENT_BIN:-}" idmap-overlay-client)"
 require_safe_toml_path "path of idmap-overlay-client" "$CLIENT_BIN"
 
+# Exits unless DAEMON_BIN is an executable file that is owned by root and not writable by others. If it
+# is a symlink, root must own that too. Then replaces DAEMON_BIN with the resolved path, so that
+# changing the symlink after the check has no effect. The directories above it are not checked.
+require_root_owned_daemon_bin() {
+    local resolved uid mode reason=""
+    if ! resolved="$(realpath -e -- "$DAEMON_BIN" 2>/dev/null)"; then
+        reason="it does not exist or is a dangling symlink"
+    elif [[ ! -f "$resolved" || ! -x "$resolved" ]]; then
+        reason="it is not an executable file"
+    elif [[ -L "$DAEMON_BIN" && "$(stat -c %u -- "$DAEMON_BIN")" != 0 ]]; then
+        reason="it is a symlink that is not owned by root"
+    else
+        read -r uid mode < <(stat -c '%u %a' -- "$resolved")
+        if [[ "$uid" != 0 ]]; then
+            reason="$resolved is owned by UID $uid instead of root"
+        elif [[ ! "$mode" =~ ^[0-7]{1,4}$ ]] || (((8#$mode & 8#022) != 0)); then
+            reason="$resolved is writable by group or others (mode $mode)"
+        fi
+    fi
+    if [[ -n "$reason" ]]; then
+        echo "ERROR: refusing to run idmap-overlayd binary '$DAEMON_BIN' as root: $reason." >&2
+        echo "Install it with 'sudo install -m 0755 <built-binary> /usr/local/bin/idmap-overlayd', or test a running daemon with IDMAP_OVERLAY_SOCKET=/run/idmap-overlayd.sock." >&2
+        exit 1
+    fi
+    DAEMON_BIN="$resolved"
+}
+
 for tool in podman cc tar install runuser setpriv findmnt; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "ERROR: required tool '$tool' not found in PATH." >&2
@@ -118,6 +148,10 @@ ROOT_STAGE=""        # root's, 0700
 DAEMON_WORK=""       # root's, 0755
 SPAWNED_DAEMON_PID=""
 SOCK_PATH="${IDMAP_OVERLAY_SOCKET:-}"
+
+if [[ -z "$SOCK_PATH" ]]; then
+    require_root_owned_daemon_bin
+fi
 
 # Runs a command as the target user, with only the environment variables set here. The arguments may
 # start with more NAME=VALUE pairs.
