@@ -17,6 +17,8 @@ use std::ffi::CString;
 use std::fs;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{
     AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RawDir, Statx, StatxFlags, Timespec,
@@ -42,19 +44,38 @@ const AUFS_META_PREFIX: &[u8] = b".wh..wh.";
 const INITIAL_DIRENT_BUF_CAP: usize = 8192;
 const MAX_DIRENT_BUF_CAP: usize = 1024 * 1024;
 
+/// How long to wait for another process to finish normalizing the same layer.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// RAII exclusive `flock(2)` guard on a directory FD.
 struct FlockGuard<'a> {
     fd: BorrowedFd<'a>,
 }
 
 impl<'a> FlockGuard<'a> {
-    fn lock_exclusive(fd: BorrowedFd<'a>) -> rustix::io::Result<Self> {
+    /// Locks `fd`, retrying every `interval` while another process holds the lock.
+    ///
+    /// Returns `Errno::TIMEDOUT` if the lock is still held after `timeout`. It is always tried at
+    /// least once.
+    fn lock_exclusive_bounded(
+        fd: BorrowedFd<'a>,
+        timeout: Duration,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        let start = Instant::now();
+        let deadline = start.checked_add(timeout).unwrap_or(start);
         loop {
-            match flock(fd, FlockOperation::LockExclusive) {
+            match flock(fd, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => return Ok(Self { fd }),
-                Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN | Errno::INTR) => {}
                 Err(e) => return Err(e),
             }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Errno::TIMEDOUT);
+            }
+            thread::sleep(interval.min(deadline - now));
         }
     }
 }
@@ -237,8 +258,9 @@ fn open_subdir(parent_fd: BorrowedFd<'_>, name: &CString) -> Result<OwnedFd, Cli
 /// symlinks, performs crash-safe conversions (`mknodat` before `unlinkat`), restores modified
 /// directory `(atime, mtime)`, removes [`LEGACY_WHITEOUT_MARKER_XATTR`] from the layer root, and
 /// stamps the marker on the parent directory. Fails closed without stamping the marker on any
-/// conversion error. If the parent directory cannot hold a marker, the layer is still normalized,
-/// but every mount takes the slow path.
+/// conversion error, and fails if another process holds the lock for more than 5 seconds. If the
+/// parent directory cannot hold a marker, the layer is still normalized, but every mount takes the
+/// slow path.
 pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
     let canon = fs::canonicalize(lower_path).map_err(|e| {
         ClientError::Runtime(format!(
@@ -269,12 +291,14 @@ pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
     }
 
     // Slow path: serialize per-layer normalization across concurrent mounts.
-    let _lock = FlockGuard::lock_exclusive(root_fd.as_fd()).map_err(|e| {
-        ClientError::Runtime(format!(
-            "flock(LOCK_EX) on lowerdir '{}' failed: {e}",
-            canon.display()
-        ))
-    })?;
+    let _lock =
+        FlockGuard::lock_exclusive_bounded(root_fd.as_fd(), LOCK_TIMEOUT, LOCK_POLL_INTERVAL)
+            .map_err(|e| {
+                ClientError::Runtime(format!(
+                    "flock(LOCK_EX) on lowerdir '{}' failed: {e}",
+                    canon.display()
+                ))
+            })?;
 
     // Double-check under exclusive lock in case a peer just finished normalizing.
     if is_normalized()? {
@@ -526,7 +550,6 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
-    use std::thread;
     use std::time::UNIX_EPOCH;
 
     use rustix::fs::{getxattr, lstat, setxattr, utimensat};
@@ -779,6 +802,69 @@ mod tests {
             Some(OVERLAY_OPAQUE_VALUE)
         );
         assert_marked(&layer);
+    }
+
+    #[test]
+    fn bounded_lock_succeeds_immediately_when_uncontended_and_unlocks_on_drop() {
+        let tmp = TempDir::new().unwrap();
+        let first = File::open(tmp.path()).unwrap();
+        let second = File::open(tmp.path()).unwrap();
+        let lock = |file| FlockGuard::lock_exclusive_bounded(file, Duration::ZERO, Duration::ZERO);
+
+        let guard = lock(first.as_fd()).unwrap();
+        assert_eq!(lock(second.as_fd()).err(), Some(Errno::TIMEDOUT));
+        drop(guard);
+        assert!(lock(second.as_fd()).is_ok());
+    }
+
+    #[test]
+    fn bounded_lock_times_out_while_contended() {
+        let tmp = TempDir::new().unwrap();
+        let holder = File::open(tmp.path()).unwrap();
+        let waiter = File::open(tmp.path()).unwrap();
+        flock(&holder, FlockOperation::LockExclusive).unwrap();
+
+        // `Duration::MAX` has no representable deadline, which must not mean waiting forever.
+        for (timeout, min_wait) in [
+            (Duration::from_millis(50), Duration::from_millis(50)),
+            (Duration::MAX, Duration::ZERO),
+        ] {
+            let start = Instant::now();
+            let res = FlockGuard::lock_exclusive_bounded(
+                waiter.as_fd(),
+                timeout,
+                Duration::from_millis(10),
+            );
+            assert_eq!(res.err(), Some(Errno::TIMEDOUT), "{timeout:?}");
+            let waited = start.elapsed();
+            assert!(waited >= min_wait && waited < LOCK_TIMEOUT, "{waited:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_lock_succeeds_when_released_during_the_wait() {
+        const HOLD: Duration = Duration::from_millis(30);
+        let tmp = TempDir::new().unwrap();
+        let holder = File::open(tmp.path()).unwrap();
+        let waiter = File::open(tmp.path()).unwrap();
+        flock(&holder, FlockOperation::LockExclusive).unwrap();
+
+        thread::scope(|scope| {
+            let start = Instant::now();
+            // Unlock explicitly, because closing `holder` has no effect while a child forked by
+            // another test still has a copy of it.
+            scope.spawn(|| {
+                thread::sleep(HOLD);
+                flock(&holder, FlockOperation::Unlock).unwrap();
+            });
+            let res = FlockGuard::lock_exclusive_bounded(
+                waiter.as_fd(),
+                LOCK_TIMEOUT,
+                Duration::from_millis(10),
+            );
+            assert!(res.is_ok(), "{:?}", res.err());
+            assert!(start.elapsed() >= HOLD);
+        });
     }
 
     #[test]
