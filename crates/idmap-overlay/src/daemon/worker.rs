@@ -97,6 +97,85 @@ fn read_optional_subid_file(path: &Path) -> Result<String, WorkerOutcome> {
     }
 }
 
+/// Identity and user-namespace state of a peer that passed [`authenticate_peer`].
+struct AuthenticatedPeer {
+    uid: HostUid,
+    gid: HostGid,
+    uid_map: UserNsMap<PauseUid, HostUid>,
+    gid_map: UserNsMap<PauseGid, HostGid>,
+    userns_fd: OwnedFd,
+}
+
+/// Authenticates the peer of `cfd` via `SO_PEERCRED` and `SO_PEERPIDFD`, rejecting host root.
+///
+/// The peer's `/proc/<pid>` state is read between two pidfd liveness checks, so a recycled PID
+/// can never be mistaken for the peer.
+fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> {
+    let cred =
+        peer_cred(cfd).map_err(|e| WorkerOutcome::err(e, format!("SO_PEERCRED failed: {e}")))?;
+    if cred.uid == HostUid(0) {
+        return Err(WorkerOutcome::err(
+            Errno::PERM,
+            "host root (uid 0) is not permitted to use idmap-overlayd",
+        ));
+    }
+
+    let pidfd =
+        peer_pidfd(cfd).map_err(|e| WorkerOutcome::err(e, format!("SO_PEERPIDFD failed: {e}")))?;
+    if !pidfd_is_alive(&pidfd)
+        .map_err(|e| WorkerOutcome::err(e, format!("pidfd liveness check failed: {e}")))?
+    {
+        return Err(WorkerOutcome::err(
+            Errno::SRCH,
+            "peer exited before authentication",
+        ));
+    }
+
+    let raw_pid = cred.pid.as_raw_nonzero().get();
+    let uid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/uid_map")).map_err(|e| {
+        WorkerOutcome::err(
+            io_err_to_errno(&e),
+            format!("read peer /proc/{raw_pid}/uid_map failed: {e}"),
+        )
+    })?;
+    let gid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/gid_map")).map_err(|e| {
+        WorkerOutcome::err(
+            io_err_to_errno(&e),
+            format!("read peer /proc/{raw_pid}/gid_map failed: {e}"),
+        )
+    })?;
+    let userns_fd = openat(
+        CWD,
+        format!("/proc/{raw_pid}/ns/user"),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| WorkerOutcome::err(e, format!("open peer userns failed: {e}")))?;
+
+    if !pidfd_is_alive(&pidfd)
+        .map_err(|e| WorkerOutcome::err(e, format!("pidfd post-auth check failed: {e}")))?
+    {
+        return Err(WorkerOutcome::err(
+            Errno::SRCH,
+            "peer exited during authentication",
+        ));
+    }
+    drop(pidfd);
+
+    let uid_map = parse_proc_idmap(&uid_map_text)
+        .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer uid_map: {e}")))?;
+    let gid_map = parse_proc_idmap(&gid_map_text)
+        .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer gid_map: {e}")))?;
+
+    Ok(AuthenticatedPeer {
+        uid: cred.uid,
+        gid: cred.gid,
+        uid_map,
+        gid_map,
+        userns_fd,
+    })
+}
+
 impl<B: LayerConfigBackend> MountWorker<B> {
     fn process_request(&mut self, cfd: &OwnedFd) -> Result<OwnedFd, WorkerOutcome> {
         // 1. Apply bounded receive/send socket timeouts so a stalled client cannot hang us.
@@ -125,89 +204,35 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         }
 
         // 3. Authenticate peer via SO_PEERCRED + SO_PEERPIDFD (race-free against PID reuse).
-        let cred = peer_cred(cfd)
-            .map_err(|e| WorkerOutcome::err(e, format!("SO_PEERCRED failed: {e}")))?;
-        if cred.uid == HostUid(0) {
-            return Err(WorkerOutcome::err(
-                Errno::PERM,
-                "host root (uid 0) is not permitted to use idmap-overlayd",
-            ));
-        }
+        let peer = authenticate_peer(cfd)?;
 
-        let pidfd = peer_pidfd(cfd)
-            .map_err(|e| WorkerOutcome::err(e, format!("SO_PEERPIDFD failed: {e}")))?;
-        if !pidfd_is_alive(&pidfd)
-            .map_err(|e| WorkerOutcome::err(e, format!("pidfd liveness check failed: {e}")))?
-        {
-            return Err(WorkerOutcome::err(
-                Errno::SRCH,
-                "peer exited before authentication",
-            ));
-        }
-
-        let raw_pid = cred.pid.as_raw_nonzero().get();
-        let uid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/uid_map")).map_err(|e| {
-            WorkerOutcome::err(
-                io_err_to_errno(&e),
-                format!("read peer /proc/{raw_pid}/uid_map failed: {e}"),
-            )
-        })?;
-        let gid_map_text = fs::read_to_string(format!("/proc/{raw_pid}/gid_map")).map_err(|e| {
-            WorkerOutcome::err(
-                io_err_to_errno(&e),
-                format!("read peer /proc/{raw_pid}/gid_map failed: {e}"),
-            )
-        })?;
-        let peer_uns_fd = openat(
-            CWD,
-            format!("/proc/{raw_pid}/ns/user"),
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| WorkerOutcome::err(e, format!("open peer userns failed: {e}")))?;
-
-        if !pidfd_is_alive(&pidfd)
-            .map_err(|e| WorkerOutcome::err(e, format!("pidfd post-auth check failed: {e}")))?
-        {
-            return Err(WorkerOutcome::err(
-                Errno::SRCH,
-                "peer exited during authentication",
-            ));
-        }
-        drop(pidfd);
-
-        let peer_uid_map: UserNsMap<PauseUid, HostUid> = parse_proc_idmap(&uid_map_text)
-            .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer uid_map: {e}")))?;
-        let peer_gid_map: UserNsMap<PauseGid, HostGid> = parse_proc_idmap(&gid_map_text)
-            .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer gid_map: {e}")))?;
-
-        let username = lookup_username_by_uid(cred.uid)
-            .map_err(|e| WorkerOutcome::err(e, format!("getpwuid_r({}) failed: {e}", cred.uid)))?;
+        let username = lookup_username_by_uid(peer.uid)
+            .map_err(|e| WorkerOutcome::err(e, format!("getpwuid_r({}) failed: {e}", peer.uid)))?;
 
         let subuid_content = read_optional_subid_file(&self.subuid_path)?;
         let subgid_content = read_optional_subid_file(&self.subgid_path)?;
 
-        // Per subuid(5) & subgid(5), BOTH files are keyed strictly by `HostUid(cred.uid)`.
+        // Per subuid(5) & subgid(5), BOTH files are keyed strictly by `HostUid(peer.uid)`.
         let allowed_u =
-            parse_subid_ranges(cred.uid, username.as_deref(), cred.uid, &subuid_content).map_err(
+            parse_subid_ranges(peer.uid, username.as_deref(), peer.uid, &subuid_content).map_err(
                 |e| WorkerOutcome::err(Errno::PERM, format!("subuid policy error: {e}")),
             )?;
         let allowed_g =
-            parse_subid_ranges(cred.uid, username.as_deref(), cred.gid, &subgid_content).map_err(
+            parse_subid_ranges(peer.uid, username.as_deref(), peer.gid, &subgid_content).map_err(
                 |e| WorkerOutcome::err(Errno::PERM, format!("subgid policy error: {e}")),
             )?;
 
-        let composed_u = compose_idmap(&peer_uid_map, req.uid_maps(), &allowed_u).map_err(|e| {
+        let composed_u = compose_idmap(&peer.uid_map, req.uid_maps(), &allowed_u).map_err(|e| {
             WorkerOutcome::err(compose_error_errno(&e), format!("uid map composition: {e}"))
         })?;
-        let composed_g = compose_idmap(&peer_gid_map, req.gid_maps(), &allowed_g).map_err(|e| {
+        let composed_g = compose_idmap(&peer.gid_map, req.gid_maps(), &allowed_g).map_err(|e| {
             WorkerOutcome::err(compose_error_errno(&e), format!("gid map composition: {e}"))
         })?;
 
-        let worker_puid = choose_worker_pause_id(&peer_uid_map, req.uid_maps()).map_err(|e| {
+        let worker_puid = choose_worker_pause_id(&peer.uid_map, req.uid_maps()).map_err(|e| {
             WorkerOutcome::err(compose_error_errno(&e), format!("choose worker uid: {e}"))
         })?;
-        let worker_pgid = choose_worker_pause_id(&peer_gid_map, req.gid_maps()).map_err(|e| {
+        let worker_pgid = choose_worker_pause_id(&peer.gid_map, req.gid_maps()).map_err(|e| {
             WorkerOutcome::err(compose_error_errno(&e), format!("choose worker gid: {e}"))
         })?;
 
@@ -383,7 +408,7 @@ impl<B: LayerConfigBackend> MountWorker<B> {
             .backend
             .configure_and_mount(
                 idmap_tfd,
-                peer_uns_fd,
+                peer.userns_fd,
                 WorkerPauseCreds {
                     uid: worker_puid,
                     gid: worker_pgid,
