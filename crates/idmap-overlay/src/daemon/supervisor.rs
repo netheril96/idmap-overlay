@@ -194,6 +194,13 @@ fn reap_exited_workers(
     }
 }
 
+/// Returns the time `timeout` after `now`, or `now` itself if that time cannot be represented.
+///
+/// An absurdly long timeout therefore expires at once, instead of panicking or never expiring.
+fn deadline_after(now: Instant, timeout: Duration) -> Instant {
+    now.checked_add(timeout).unwrap_or(now)
+}
+
 fn enforce_deadlines(
     active_workers: &mut [ActiveWorker],
     now: Instant,
@@ -364,7 +371,8 @@ pub fn run_supervisor(
                     }
                     Signal::TERM | Signal::INT if !shutting_down => {
                         shutting_down = true;
-                        shutdown_deadline = Some(Instant::now() + opts.shutdown_grace);
+                        shutdown_deadline =
+                            Some(deadline_after(Instant::now(), opts.shutdown_grace));
                     }
                     _ => {}
                 }
@@ -396,7 +404,7 @@ pub fn run_supervisor(
                         match forked {
                             Ok(pid) => active_workers.push(ActiveWorker {
                                 pid,
-                                deadline: Instant::now() + opts.worker_timeout,
+                                deadline: deadline_after(Instant::now(), opts.worker_timeout),
                                 killed: false,
                             }),
                             Err(_) => break,
@@ -418,6 +426,15 @@ pub fn run_supervisor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadline_after_expires_at_once_on_overflow() {
+        let now = Instant::now();
+        let timeout = Duration::from_millis(250);
+        assert_eq!(deadline_after(now, timeout).duration_since(now), timeout);
+        assert_eq!(deadline_after(now, Duration::ZERO), now);
+        assert_eq!(deadline_after(now, Duration::MAX), now);
+    }
 
     #[test]
     fn compute_poll_timeout_picks_earliest_unkilled_deadline() {

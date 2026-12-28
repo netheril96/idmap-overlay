@@ -55,6 +55,10 @@ pub const DEFAULT_IO_TIMEOUT_MS: u64 = 5_000;
 /// Minimum allowed timeout in milliseconds for `--worker-timeout-ms` and `--io-timeout-ms`.
 pub const MIN_TIMEOUT_MS: u64 = 100;
 
+/// Maximum allowed timeout in milliseconds (one hour) for `--worker-timeout-ms` and
+/// `--io-timeout-ms`.
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
+
 /// Default octal file mode applied when binding `--socket` directly (`--socket-mode`).
 pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
 
@@ -101,7 +105,16 @@ pub enum ConfigError {
     EmptyPath(&'static str),
     MissingAllowRoot,
     InvalidMaxWorkers(String),
-    InvalidTimeout { flag: &'static str, value: String },
+    InvalidTimeout {
+        flag: &'static str,
+        value: String,
+    },
+    /// The watchdog would kill a worker before its socket timeout could expire. Either value may be
+    /// a default.
+    WorkerTimeoutBelowIoTimeout {
+        worker_ms: u64,
+        io_ms: u64,
+    },
     InvalidSocketMode(String),
 }
 
@@ -127,7 +140,12 @@ impl fmt::Display for ConfigError {
             ),
             Self::InvalidTimeout { flag, value } => write!(
                 f,
-                "invalid {flag} '{value}' (expected integer milliseconds >= {MIN_TIMEOUT_MS})"
+                "invalid {flag} '{value}' \
+                 (expected integer milliseconds in {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS})"
+            ),
+            Self::WorkerTimeoutBelowIoTimeout { worker_ms, io_ms } => write!(
+                f,
+                "--worker-timeout-ms ({worker_ms}) must not be less than --io-timeout-ms ({io_ms})"
             ),
             Self::InvalidSocketMode(v) => {
                 write!(
@@ -292,7 +310,7 @@ impl DaemonConfig {
                     }
                     let v = next_val("--worker-timeout-ms", &mut i)?;
                     let parsed = parse_strict_ascii_u64(v)
-                        .filter(|&ms| ms >= MIN_TIMEOUT_MS)
+                        .filter(|ms| (MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(ms))
                         .ok_or_else(|| ConfigError::InvalidTimeout {
                             flag: "--worker-timeout-ms",
                             value: v.to_owned(),
@@ -305,7 +323,7 @@ impl DaemonConfig {
                     }
                     let v = next_val("--io-timeout-ms", &mut i)?;
                     let parsed = parse_strict_ascii_u64(v)
-                        .filter(|&ms| ms >= MIN_TIMEOUT_MS)
+                        .filter(|ms| (MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(ms))
                         .ok_or_else(|| ConfigError::InvalidTimeout {
                             flag: "--io-timeout-ms",
                             value: v.to_owned(),
@@ -329,6 +347,12 @@ impl DaemonConfig {
             return Err(ConfigError::MissingAllowRoot);
         }
 
+        let worker_ms = worker_timeout_ms.unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
+        let io_ms = io_timeout_ms.unwrap_or(DEFAULT_IO_TIMEOUT_MS);
+        if worker_ms < io_ms {
+            return Err(ConfigError::WorkerTimeoutBelowIoTimeout { worker_ms, io_ms });
+        }
+
         Ok(DaemonCommand::Run(Self {
             socket,
             allow_roots,
@@ -338,10 +362,8 @@ impl DaemonConfig {
             subuid_path: subuid_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SUBUID_PATH)),
             subgid_path: subgid_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SUBGID_PATH)),
             max_workers: max_workers.unwrap_or(DEFAULT_MAX_WORKERS),
-            worker_timeout: Duration::from_millis(
-                worker_timeout_ms.unwrap_or(DEFAULT_WORKER_TIMEOUT_MS),
-            ),
-            io_timeout: Duration::from_millis(io_timeout_ms.unwrap_or(DEFAULT_IO_TIMEOUT_MS)),
+            worker_timeout: Duration::from_millis(worker_ms),
+            io_timeout: Duration::from_millis(io_ms),
             socket_mode: socket_mode.unwrap_or(DEFAULT_SOCKET_MODE),
         }))
     }
@@ -708,6 +730,48 @@ mod tests {
     }
 
     #[test]
+    fn parse_requires_worker_timeout_of_at_least_io_timeout() {
+        // Returns the effective (worker, I/O) timeouts in milliseconds.
+        let parse = |flags: &[&str]| {
+            let args = [&["--allow-root", "/home"], flags].concat();
+            DaemonConfig::parse(&args).map(|command| match command {
+                DaemonCommand::Run(cfg) => {
+                    (cfg.worker_timeout.as_millis(), cfg.io_timeout.as_millis())
+                }
+                other => panic!("expected Run, got {other:?}"),
+            })
+        };
+        let too_short =
+            |worker_ms, io_ms| Err(ConfigError::WorkerTimeoutBelowIoTimeout { worker_ms, io_ms });
+
+        for (flags, want) in [
+            (
+                &["--worker-timeout-ms=3600000", "--io-timeout-ms=3600000"][..],
+                Ok((3_600_000, 3_600_000)),
+            ),
+            (
+                &["--worker-timeout-ms=301", "--io-timeout-ms=300"],
+                Ok((301, 300)),
+            ),
+            (
+                &["--worker-timeout-ms=300", "--io-timeout-ms=300"],
+                Ok((300, 300)),
+            ),
+            (
+                &["--worker-timeout-ms=299", "--io-timeout-ms=300"],
+                too_short(299, 300),
+            ),
+            // The default of the other flag counts too.
+            (&["--worker-timeout-ms=5000"], Ok((5000, 5000))),
+            (&["--worker-timeout-ms=4999"], too_short(4999, 5000)),
+            (&["--io-timeout-ms=10000"], Ok((10_000, 10_000))),
+            (&["--io-timeout-ms=10001"], too_short(10_000, 10_001)),
+        ] {
+            assert_eq!(parse(flags), want, "{flags:?}");
+        }
+    }
+
+    #[test]
     fn parse_records_which_subid_flags_were_given_even_with_default_paths() {
         for (args, want) in [
             (&[][..], (false, false)),
@@ -775,8 +839,8 @@ mod tests {
             );
         }
 
-        // Invalid timeouts (< 100ms or malformed)
-        for bad in ["0", "99", "-100", "+100", "10s", ""] {
+        // Invalid timeouts (< 100ms, > 1h, or malformed)
+        for bad in ["0", "99", "3600001", "-100", "+100", "10s", ""] {
             assert_eq!(
                 DaemonConfig::parse(&["--allow-root", "/home", "--worker-timeout-ms", bad]),
                 Err(ConfigError::InvalidTimeout {
