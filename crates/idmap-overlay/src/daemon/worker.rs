@@ -16,7 +16,7 @@ use idmap_overlay_core::path_policy::{
     relative_to_base,
 };
 use idmap_overlay_core::proc_map::{UserNsMap, parse_proc_idmap};
-use idmap_overlay_core::proc_status::verify_ns_bracket;
+use idmap_overlay_core::proc_status::{parse_proc_status, verify_ns_bracket, verify_peer_status};
 use idmap_overlay_core::proto::{
     MAX_REQUEST_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
 };
@@ -155,12 +155,23 @@ fn verify_peer_namespaces(
     .map_err(|e| WorkerOutcome::err(Errno::PERM, e.to_string()))
 }
 
-/// Authenticates the peer of `cfd` via `SO_PEERCRED` and `SO_PEERPIDFD`, rejecting host root and
-/// peers in the daemon's own user namespace.
+/// Checks from the content of `/proc/<pid>/status` that the peer still runs as `expected_uid` and
+/// holds the capabilities required to use the daemon.
+fn check_peer_status(status: &[u8], expected_uid: HostUid) -> Result<(), WorkerOutcome> {
+    // The peer chooses its process name, which may not be UTF-8. The lines we use are ASCII.
+    let status = parse_proc_status(&String::from_utf8_lossy(status))
+        .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer status: {e}")))?;
+    verify_peer_status(status, expected_uid)
+        .map_err(|e| WorkerOutcome::err(Errno::PERM, e.to_string()))?;
+    Ok(())
+}
+
+/// Authenticates the peer of `cfd` via `SO_PEERCRED` and `SO_PEERPIDFD`, rejecting host root, peers
+/// in the daemon's own user namespace, and peers without the required capabilities in theirs.
 ///
 /// The peer's `/proc/<pid>` state is read between two pidfd liveness checks, so a recycled PID
 /// can never be mistaken for the peer. It is also read between two openings of the peer's
-/// namespaces, so the ID maps are known to belong to the returned user namespace.
+/// namespaces, so the ID maps and capabilities are known to belong to the returned user namespace.
 fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> {
     let cred =
         peer_cred(cfd).map_err(|e| WorkerOutcome::err(e, format!("SO_PEERCRED failed: {e}")))?;
@@ -198,6 +209,12 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
             format!("read peer /proc/{raw_pid}/gid_map failed: {e}"),
         )
     })?;
+    let status = fs::read(format!("/proc/{raw_pid}/status")).map_err(|e| {
+        WorkerOutcome::err(
+            io_err_to_errno(&e),
+            format!("read peer /proc/{raw_pid}/status failed: {e}"),
+        )
+    })?;
 
     let namespaces_after = PeerNamespaces::open(&pidfd)?;
     if !pidfd_is_alive(&pidfd)
@@ -218,6 +235,7 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
     )
     .map_err(|e| WorkerOutcome::err(e, format!("open own userns failed: {e}")))?;
     verify_peer_namespaces(&namespaces, &namespaces_after, &self_userns)?;
+    check_peer_status(&status, cred.uid)?;
 
     let uid_map = parse_proc_idmap(&uid_map_text)
         .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid peer uid_map: {e}")))?;
@@ -589,7 +607,7 @@ mod tests {
 
     use idmap_overlay_core::ids::{ContainerUid, PauseUid, PodmanMapExtent};
     use idmap_overlay_core::options::IdmapSpec;
-    use idmap_overlay_core::proc_status::NsBracketError;
+    use idmap_overlay_core::proc_status::{NsBracketError, REQUIRED_PEER_CAPS};
     use idmap_overlay_core::proto::MAX_RESPONSE_WIRE_BYTES;
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use rustix::process::{getgid, getuid};
@@ -857,6 +875,47 @@ mod tests {
             };
             assert_eq!(got, want.map(|e| (Errno::PERM, e.to_string())));
         }
+    }
+
+    #[test]
+    fn check_peer_status_requires_expected_euid_and_capabilities() {
+        const PEER: HostUid = HostUid(1000);
+        // The name is not UTF-8, and `no_new_privs` must not matter.
+        let status = |euid: u32, caps: u64| {
+            let mut out = b"Name:\tpod\xff\xfeman\n".to_vec();
+            out.extend_from_slice(
+                format!("Uid:\t1000\t{euid}\t1000\t1000\nCapEff:\t{caps:016x}\nNoNewPrivs:\t1\n")
+                    .as_bytes(),
+            );
+            out
+        };
+        let check = |status: &[u8]| match check_peer_status(status, PEER) {
+            Ok(()) => None,
+            Err(WorkerOutcome::Error { errno, message }) => Some((errno, message)),
+            Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
+        };
+
+        assert_eq!(check(&status(1000, REQUIRED_PEER_CAPS)), None);
+        assert_eq!(check(&status(1000, u64::MAX)), None);
+
+        let (errno, message) = check(&status(1001, u64::MAX)).unwrap();
+        assert_eq!(errno, Errno::PERM);
+        assert_eq!(message, "peer effective UID is 1001, expected 1000");
+
+        // Lacks only `CAP_SYS_ADMIN`.
+        let (errno, message) = check(&status(1000, !(1 << 21))).unwrap();
+        assert_eq!(errno, Errno::PERM);
+        assert!(
+            message.starts_with("peer lacks required capabilities"),
+            "got: {message}"
+        );
+
+        let (errno, message) = check(b"Name:\t\xff\nUid:\t1000\t1000\t1000\t1000\n").unwrap();
+        assert_eq!(errno, Errno::INVAL);
+        assert_eq!(
+            message,
+            "invalid peer status: process status has no 'CapEff:' line"
+        );
     }
 
     #[test]
