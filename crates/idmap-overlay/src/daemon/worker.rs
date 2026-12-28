@@ -34,6 +34,12 @@ use crate::sys::sock::{
     set_socket_timeouts,
 };
 
+/// Attributes set on the cloned backing tree.
+///
+/// `NOSYMFOLLOW` stops layer path lookups from following symlinks in the peer-writable tree.
+/// Symlinks inside the resulting overlay still resolve, since that mount carries its own flags.
+const BACKING_TREE_MOUNT_ATTRS: MountAttrIdmap = MountAttrIdmap::IDMAP_NOSUID_NODEV_NOSYMFOLLOW;
+
 /// Disposable per-connection mount worker configured at daemon startup.
 pub struct MountWorker<B: LayerConfigBackend> {
     pub allow_roots: Vec<AllowRoot>,
@@ -405,7 +411,7 @@ impl<B: LayerConfigBackend> MountWorker<B> {
             &idmap_tfd,
             c"",
             AtFlags::EMPTY_PATH,
-            MountAttrIdmap::IDMAP_NOSUID_NODEV,
+            BACKING_TREE_MOUNT_ATTRS,
             &umap_fd,
         )
         .map_err(|e| {
@@ -514,6 +520,7 @@ mod tests {
 
     use crate::backend::MountError;
     use crate::daemon::open_allow_roots;
+    use crate::sys::mount::MountAttrFlags;
     use crate::sys::openat2::open_dir_opath;
 
     use super::*;
@@ -601,6 +608,15 @@ mod tests {
         drop(client3);
         let mut worker3 = dummy_worker();
         assert_eq!(worker3.handle_connection(server3), 0);
+    }
+
+    #[test]
+    fn backing_tree_mount_attrs_are_exactly_idmap_nosuid_nodev_nosymfollow() {
+        let want = MountAttrFlags::MOUNT_ATTR_IDMAP
+            | MountAttrFlags::MOUNT_ATTR_NOSUID
+            | MountAttrFlags::MOUNT_ATTR_NODEV
+            | MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW;
+        assert_eq!(BACKING_TREE_MOUNT_ATTRS.bits(), u64::from(want.bits()));
     }
 
     #[test]
