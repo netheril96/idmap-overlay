@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Unprivileged 3-level namespace end-to-end integration test (`U0/tmpfs -> U1 -> U2`)
 //! exercising the REAL compiled `idmap-overlayd` and `idmap-overlay-client` binaries across
@@ -10,7 +10,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,14 +26,14 @@ use idmap_overlay::sys::ns::{
     set_resuid, unshare_mount_ns, unshare_user_ns,
 };
 use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, set_socket_timeouts};
-use idmap_overlay::sys::systemd::dup_to_listen_fd_start;
+use idmap_overlay::sys::systemd::SD_LISTEN_FDS_START;
 use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
 use idmap_overlay_core::proto::MAX_RESPONSE_WIRE_BYTES;
 use idmap_overlay_core::subid::parse_subid_ranges;
 use rustix::fs::{
     AtFlags, CWD, FileType, Gid, Mode, OFlags, Uid, chmod, chown, chownat, lgetxattr, lstat, openat,
 };
-use rustix::io::{self, Errno};
+use rustix::io::{self, Errno, FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::mount::{MountFlags, mount};
 use rustix::net::{
     AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
@@ -627,6 +627,33 @@ fn spawn_daemon(args: &[&str]) -> DaemonGuard {
             exit_immediately(127);
         }
         ForkResult::Parent(pid) => DaemonGuard::new(pid),
+    }
+}
+
+/// Duplicates `fd` onto `SD_LISTEN_FDS_START` (FD `3`) with `FD_CLOEXEC` cleared so a child
+/// process about to `exec` inherits it as a systemd-activated socket.
+///
+/// Intended strictly for freshly forked single-threaded child processes immediately prior to
+/// `exec`.
+#[allow(unsafe_code)]
+fn dup_to_listen_fd_start(fd: impl AsFd) -> io::Result<()> {
+    let raw_src = fd.as_fd().as_raw_fd();
+    let target = SD_LISTEN_FDS_START as libc::c_int;
+    if raw_src == target {
+        let flags = fcntl_getfd(fd.as_fd())?;
+        if flags.contains(FdFlags::CLOEXEC) {
+            fcntl_setfd(fd.as_fd(), flags - FdFlags::CLOEXEC)?;
+        }
+        return Ok(());
+    }
+    // SAFETY: `raw_src` is a live borrowed descriptor. Replacing FD 3 cannot corrupt an `OwnedFd`
+    // still in use: the only caller is a freshly forked, single-threaded child that never uses the
+    // previous FD 3 and leaves via `exec` or `_exit` without dropping its owner.
+    let rc = unsafe { libc::dup2(raw_src, target) };
+    if rc < 0 {
+        Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO))
+    } else {
+        Ok(())
     }
 }
 

@@ -236,8 +236,8 @@ Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteout
 ### Unsafe Quarantine & Crate Layout
 
 - **`crates/core` (`idmap-overlay-core`)**: `#![forbid(unsafe_code)]`, zero external runtime dependencies — pure ID domain types, `/proc` map parser, `/etc/sub{u,g}id` parser, piecewise-linear composer, path policy, Podman CLI/option parser, wire codec.
-- **`crates/idmap-overlay/src/sys/`**: only location where `unsafe` is permitted; **`rustix`-first** for all standard Linux syscalls (`mount`, `openat2`, `net`, `process`, `thread` — including `rustix::thread::set_thread_groups` for `setgroups` and `rustix::thread::move_into_link_name_space` for `setns` — `event`, `pipe`, `fs`), with thin `rustix`-convention `libc` shims (`AsFd`/`BorrowedFd`/`OwnedFd`, `&CStr`, strongly typed flags, `rustix::io::Result<T>`) solely for syscalls `rustix` omits (`SYS_mount_setattr`, `fork`/`_exit`, `SYS_close_range`, `getpwuid_r`, `SO_PEERPIDFD`, `signalfd`/`sigprocmask`/`sigaction`/`sigemptyset`/`sigaddset`, and `dup2`).
-- **`crates/idmap-overlay/src/{backend,daemon,client,bin}/`** and all integration tests: **`#![forbid(unsafe_code)]`**.
+- **`crates/idmap-overlay/src/sys/`**: only production location where `unsafe` is permitted; **`rustix`-first** for all standard Linux syscalls (`mount`, `openat2`, `net`, `process`, `thread` — including `rustix::thread::set_thread_groups` for `setgroups` and `rustix::thread::move_into_link_name_space` for `setns` — `event`, `pipe`, `fs`), with thin `rustix`-convention `libc` shims (`AsFd`/`BorrowedFd`/`OwnedFd`, `&CStr`, strongly typed flags, `rustix::io::Result<T>`) solely for syscalls `rustix` omits (`SYS_mount_setattr`, `fork`/`_exit`, `SYS_close_range`, `getpwuid_r`, `SO_PEERPIDFD`, and `signalfd`/`sigprocmask`/`sigaction`/`sigemptyset`/`sigaddset`).
+- **`crates/idmap-overlay/src/{backend,daemon,client,bin}/`** and all integration tests except `tests/namespace_e2e.rs`: **`#![forbid(unsafe_code)]`**. `tests/namespace_e2e.rs` uses `#![deny(unsafe_code)]` with a single scoped `#[allow(unsafe_code)]` for its test-only `dup2` helper.
 
 ---
 
