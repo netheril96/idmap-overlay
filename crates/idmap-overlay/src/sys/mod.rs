@@ -9,6 +9,7 @@ pub mod mount;
 pub mod ns;
 pub mod openat2;
 pub mod sock;
+pub mod statmount;
 pub mod systemd;
 
 use rustix::io::Errno;
