@@ -25,6 +25,7 @@ use idmap_overlay::daemon::worker::MountWorker;
 use idmap_overlay::sys::ns::{fork_process, lookup_username_by_uid_isolated};
 use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, send_with_fds, set_socket_timeouts};
 use idmap_overlay_core::ids::{HostGid, HostUid};
+use idmap_overlay_core::mount_policy::PropagatedMountFlags;
 use idmap_overlay_core::path_policy::ValidatedRelativeLayers;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{self, Errno};
@@ -571,6 +572,7 @@ impl LayerConfigBackend for DummyBackend {
         _peer_uns_fd: OwnedFd,
         _worker_creds: WorkerPauseCreds,
         _layers: &ValidatedRelativeLayers,
+        _propagated_flags: PropagatedMountFlags,
     ) -> Result<OwnedFd, MountError> {
         Err(MountError::new("dummy", Errno::NOSYS))
     }

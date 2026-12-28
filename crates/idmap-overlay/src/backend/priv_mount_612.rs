@@ -11,6 +11,7 @@
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
+use idmap_overlay_core::mount_policy::PropagatedMountFlags;
 use idmap_overlay_core::path_policy::{RelPath, ValidatedRelativeLayers};
 use idmap_overlay_core::proc_status::effective_overlay_caps;
 use rustix::fs::CWD;
@@ -89,6 +90,19 @@ fn creator_cred_caps(worker_creds: WorkerPauseCreds) -> u64 {
     effective_overlay_caps(worker_creds.caps_mask)
 }
 
+/// Returns the attributes of the overlay mount, including the restrictions carried over from the
+/// peer's layer mounts.
+fn overlay_fsmount_attrs(is_read_only: bool, propagated: PropagatedMountFlags) -> MountAttrFlags {
+    let mut attrs = MountAttrFlags::MOUNT_ATTR_NOSUID | MountAttrFlags::MOUNT_ATTR_NODEV;
+    attrs.set(MountAttrFlags::MOUNT_ATTR_RDONLY, is_read_only);
+    attrs.set(MountAttrFlags::MOUNT_ATTR_NOEXEC, propagated.noexec);
+    attrs.set(
+        MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW,
+        propagated.nosymfollow,
+    );
+    attrs
+}
+
 impl LayerConfigBackend for PrivMount612 {
     fn configure_and_mount(
         &self,
@@ -96,6 +110,7 @@ impl LayerConfigBackend for PrivMount612 {
         peer_uns_fd: OwnedFd,
         worker_creds: WorkerPauseCreds,
         layers: &ValidatedRelativeLayers,
+        propagated_flags: PropagatedMountFlags,
     ) -> Result<OwnedFd, MountError> {
         // 1. Isolate our mount table from shared host propagation (e.g. `shared:157`).
         ns::unshare_mount_ns().map_err(|e| MountError::new("unshare(CLONE_NEWNS)", e))?;
@@ -190,11 +205,7 @@ impl LayerConfigBackend for PrivMount612 {
         fsconfig_set_flag(&fsfd, "userxattr").map_err(|e| with_fs_log("fsconfig(userxattr)", e))?;
         fsconfig_create(&fsfd).map_err(|e| with_fs_log("fsconfig(CMD_CREATE)", e))?;
 
-        let mut mount_attrs = MountAttrFlags::MOUNT_ATTR_NOSUID | MountAttrFlags::MOUNT_ATTR_NODEV;
-        if is_read_only {
-            mount_attrs |= MountAttrFlags::MOUNT_ATTR_RDONLY;
-        }
-
+        let mount_attrs = overlay_fsmount_attrs(is_read_only, propagated_flags);
         let ovl_mntfd = fsmount(&fsfd, FsMountFlags::FSMOUNT_CLOEXEC, mount_attrs)
             .map_err(|e| with_fs_log("fsmount(overlay)", e))?;
         drop(fsfd);
@@ -223,6 +234,36 @@ mod tests {
             let err = PrivMount612::new(PathBuf::from(rel)).unwrap_err();
             assert_eq!(err.errno(), Errno::INVAL);
             assert_eq!(err.step(), "PrivMount612::new");
+        }
+    }
+
+    #[test]
+    fn overlay_fsmount_attrs_sets_exactly_the_requested_restrictions() {
+        for is_read_only in [false, true] {
+            for noexec in [false, true] {
+                for nosymfollow in [false, true] {
+                    // Literal values from Linux `<linux/mount.h>`, starting with `nosuid | nodev`.
+                    let mut want = 0x2 | 0x4;
+                    if is_read_only {
+                        want |= 0x1;
+                    }
+                    if noexec {
+                        want |= 0x8;
+                    }
+                    if nosymfollow {
+                        want |= 0x0020_0000;
+                    }
+                    let propagated = PropagatedMountFlags {
+                        noexec,
+                        nosymfollow,
+                    };
+                    assert_eq!(
+                        overlay_fsmount_attrs(is_read_only, propagated).bits(),
+                        want,
+                        "is_read_only {is_read_only}, {propagated:?}"
+                    );
+                }
+            }
         }
     }
 

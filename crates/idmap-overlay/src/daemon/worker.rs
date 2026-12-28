@@ -13,8 +13,9 @@ use std::time::Duration;
 use idmap_overlay_core::compose::{ComposeError, choose_worker_pause_id, compose_idmap};
 use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
 use idmap_overlay_core::mount_policy::{
-    MountPolicyError, MountSummary, check_init_path_mounts, evaluate_peer_layer_mounts,
-    has_blocking_init_submount, has_blocking_peer_submount, is_allowed_fs_magic,
+    MountPolicyError, MountSummary, PropagatedMountFlags, check_init_path_mounts,
+    evaluate_peer_layer_mounts, has_blocking_init_submount, has_blocking_peer_submount,
+    is_allowed_fs_magic,
 };
 use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
 use idmap_overlay_core::path_policy::{
@@ -481,6 +482,17 @@ fn check_peer_submounts(
     Ok(())
 }
 
+/// Layers that passed [`validate_and_prepare_layers_with`].
+#[derive(Debug)]
+struct PreparedLayers {
+    /// The common ancestor directory of all layers.
+    base_fd: OwnedFd,
+    /// The layers, relative to `base_fd`.
+    layers: ValidatedRelativeLayers,
+    /// Restrictions of the peer's layer mounts that the overlay must also have.
+    propagated_flags: PropagatedMountFlags,
+}
+
 /// Validates every backing directory FD and pins their common ancestor beneath an allow-root.
 ///
 /// Each FD must be on an allowed filesystem mounted in the peer's mount namespace, be a live
@@ -496,14 +508,14 @@ fn validate_and_prepare_layers_with(
     allowed_g: &AllowedRanges<HostGid>,
     peer_mnt_ns_id: u64,
     inspector: &dyn MountInspector,
-) -> Result<(OwnedFd, ValidatedRelativeLayers), WorkerOutcome> {
+) -> Result<PreparedLayers, WorkerOutcome> {
     // Must come first and cover every FD: `fstat` on a FUSE filesystem can block on its server,
     // which the peer may control.
     let peer_mounts = check_backing_filesystems(recv_fds, peer_mnt_ns_id, inspector)?;
     // The overlay is created from the daemon's view of the layers, so it would bypass a read-only
     // mount that the peer's namespace has on `upperdir` or `workdir`.
     let has_upper_work = matches!(req.mode(), WireOverlayMode::ReadWrite { .. });
-    evaluate_peer_layer_mounts(&peer_mounts, has_upper_work)
+    let propagated_flags = evaluate_peer_layer_mounts(&peer_mounts, has_upper_work)
         .map_err(|e| WorkerOutcome::err(mount_policy_errno(&e), format!("peer mounts: {e}")))?;
 
     let mut layer_info: Vec<(Stat, PathBuf)> = Vec::with_capacity(recv_fds.len());
@@ -646,7 +658,11 @@ fn validate_and_prepare_layers_with(
     }
 
     let layers = build_validated_layers(req.mode(), usize::from(req.n_lowers()), rel_paths)?;
-    Ok((base_fd, layers))
+    Ok(PreparedLayers {
+        base_fd,
+        layers,
+        propagated_flags,
+    })
 }
 
 impl<B: LayerConfigBackend> MountWorker<B> {
@@ -723,7 +739,11 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         })?;
 
         // 4. Validate every received layer FD, compute common_base, enforce allow-root + openat2.
-        let (base_fd, validated_layers) = validate_and_prepare_layers_with(
+        let PreparedLayers {
+            base_fd,
+            layers,
+            propagated_flags,
+        } = validate_and_prepare_layers_with(
             &req,
             &recv_fds,
             &self.allow_roots,
@@ -770,7 +790,8 @@ impl<B: LayerConfigBackend> MountWorker<B> {
                     gid: worker_pgid,
                     caps_mask: peer.cap_eff,
                 },
-                &validated_layers,
+                &layers,
+                propagated_flags,
             )
             .map_err(|e| WorkerOutcome::err(e.errno(), e.to_string()))?;
 
@@ -910,6 +931,7 @@ mod tests {
             _peer_uns_fd: OwnedFd,
             _worker_creds: WorkerPauseCreds,
             _layers: &ValidatedRelativeLayers,
+            _propagated_flags: PropagatedMountFlags,
         ) -> Result<OwnedFd, MountError> {
             Err(MountError::new("dummy", Errno::NOSYS))
         }
@@ -1357,6 +1379,18 @@ mod tests {
             self
         }
 
+        fn with_restrictions(
+            mut self,
+            mnt_ns_id: u64,
+            mnt_id: u64,
+            restrictions: PropagatedMountFlags,
+        ) -> Self {
+            let mount = self.mounts.get_mut(&(mnt_ns_id, mnt_id)).unwrap();
+            mount.is_noexec = restrictions.noexec;
+            mount.is_nosymfollow = restrictions.nosymfollow;
+            self
+        }
+
         fn with_unlisted(mut self, mnt_id: u64) -> Self {
             self.unlisted.insert(mnt_id);
             self
@@ -1652,7 +1686,10 @@ mod tests {
                 .with_allow_root(&self.allow_roots[0], EXT4_MAGIC)
         }
 
-        fn run(&self, inspector: &FakeMountInspector) -> Result<(), (Errno, String)> {
+        fn run(
+            &self,
+            inspector: &FakeMountInspector,
+        ) -> Result<PropagatedMountFlags, (Errno, String)> {
             match validate_and_prepare_layers_with(
                 &request(WireOverlayMode::ReadWrite { volatile: false }, 1),
                 &self.fds,
@@ -1662,7 +1699,7 @@ mod tests {
                 PEER_MNT_NS_ID,
                 inspector,
             ) {
-                Ok(_) => Ok(()),
+                Ok(prepared) => Ok(prepared.propagated_flags),
                 Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
                 Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
             }
@@ -1723,7 +1760,11 @@ mod tests {
                 vec![(SELF_MNT_NS_ID, EXTRA), (PEER_MNT_NS_ID, PEER_ROOT)],
             ),
         ] {
-            assert_eq!(fixture.run(&inspector), Ok(()), "{name}");
+            assert_eq!(
+                fixture.run(&inspector),
+                Ok(PropagatedMountFlags::default()),
+                "{name}"
+            );
             assert_eq!(*inspector.list_calls.borrow(), want_list_calls, "{name}");
         }
     }
@@ -1763,6 +1804,52 @@ mod tests {
                 Err((Errno::PERM, want.to_owned())),
                 "{magic:#x} at {mnt_point:?} in namespace {mnt_ns_id}"
             );
+        }
+    }
+
+    #[test]
+    fn noexec_and_nosymfollow_of_any_layer_mount_are_propagated() {
+        const LOWER_MNT_ID: u64 = 300;
+        let Some(fixture) = SubmountFixture::new() else {
+            return;
+        };
+        for noexec in [false, true] {
+            for nosymfollow in [false, true] {
+                // One restriction is on the mount of the lowerdir, and the other on the mount of
+                // upperdir and workdir.
+                let inspector = fixture
+                    .inspector()
+                    .with_mount(
+                        PEER_MNT_NS_ID,
+                        LOWER_MNT_ID,
+                        EXT4_MAGIC,
+                        fixture.store.join("l1/diff"),
+                    )
+                    .with_mnt_id(&fixture.fds[0], Ok(LOWER_MNT_ID))
+                    .with_restrictions(
+                        PEER_MNT_NS_ID,
+                        LOWER_MNT_ID,
+                        PropagatedMountFlags {
+                            noexec,
+                            nosymfollow: false,
+                        },
+                    )
+                    .with_restrictions(
+                        PEER_MNT_NS_ID,
+                        FakeMountInspector::PEER_MNT_ID,
+                        PropagatedMountFlags {
+                            noexec: false,
+                            nosymfollow,
+                        },
+                    );
+                assert_eq!(
+                    fixture.run(&inspector),
+                    Ok(PropagatedMountFlags {
+                        noexec,
+                        nosymfollow,
+                    })
+                );
+            }
         }
     }
 
@@ -2002,7 +2089,9 @@ mod tests {
         let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
         let fds = ["l1", "l2/diff"].map(|rel| open_dir_opath(base.join(rel)).unwrap());
 
-        let (base_fd, layers) = validate_and_prepare_layers_with(
+        let PreparedLayers {
+            base_fd, layers, ..
+        } = validate_and_prepare_layers_with(
             &read_only_request(2),
             &fds,
             &allow_roots,

@@ -9,6 +9,7 @@ use std::fmt;
 use std::os::fd::OwnedFd;
 
 use idmap_overlay_core::ids::{PauseGid, PauseUid};
+use idmap_overlay_core::mount_policy::PropagatedMountFlags;
 use idmap_overlay_core::path_policy::ValidatedRelativeLayers;
 use rustix::io::Errno;
 
@@ -89,13 +90,14 @@ impl Error for MountError {}
 pub trait LayerConfigBackend {
     /// Transitions the calling disposable worker irreversibly into `peer_uns_fd` (`U1`) with
     /// `worker_creds`, configures `overlayfs` with `layers`, and returns the detached `fsmount`
-    /// file descriptor (`ovl_mntfd`).
+    /// file descriptor (`ovl_mntfd`). The returned mount carries `propagated_flags`.
     fn configure_and_mount(
         &self,
         idmap_tfd: OwnedFd,
         peer_uns_fd: OwnedFd,
         worker_creds: WorkerPauseCreds,
         layers: &ValidatedRelativeLayers,
+        propagated_flags: PropagatedMountFlags,
     ) -> Result<OwnedFd, MountError>;
 }
 
