@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,6 +64,9 @@ const BACKING_TREE_OPEN_FLAGS: OpenTreeFlags = OpenTreeFlags::OPEN_TREE_CLONE
 /// `NOSYMFOLLOW` stops layer path lookups from following symlinks in the peer-writable tree.
 /// Symlinks inside the resulting overlay still resolve, since that mount carries its own flags.
 const BACKING_TREE_MOUNT_ATTRS: MountAttrIdmap = MountAttrIdmap::IDMAP_NOSUID_NODEV_NOSYMFOLLOW;
+
+/// Maximum size of `/etc/subuid` and `/etc/subgid`.
+const MAX_POLICY_FILE_BYTES: usize = 1024 * 1024;
 
 /// Maximum length of a line written by [`write_audit_log_line`], without the final newline.
 const MAX_AUDIT_LOG_BYTES: usize = 512;
@@ -227,13 +230,37 @@ fn mount_policy_errno(err: &MountPolicyError) -> Errno {
     }
 }
 
-fn io_err_to_errno(err: &std::io::Error) -> Errno {
-    err.raw_os_error()
-        .map_or(Errno::IO, Errno::from_raw_os_error)
+fn io_err_to_errno(err: &io::Error) -> Errno {
+    match err.raw_os_error() {
+        Some(raw) => Errno::from_raw_os_error(raw),
+        None if err.kind() == ErrorKind::FileTooLarge => Errno::FBIG,
+        None => Errno::IO,
+    }
+}
+
+/// Reads a UTF-8 text file of at most `max_bytes`. Fails with `ErrorKind::FileTooLarge` if it is
+/// larger, without reading the rest, so memory use is bounded whatever the file is.
+fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<String> {
+    // One byte more than allowed, to notice a larger file.
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut content = Vec::new();
+    fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut content)?;
+    if content.len() > max_bytes {
+        return Err(io::Error::new(
+            ErrorKind::FileTooLarge,
+            format!("file is larger than {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(content).map_err(|e| io::Error::new(ErrorKind::InvalidData, e.utf8_error()))
 }
 
 /// Reads the IDs that `/etc/subuid` or `/etc/subgid`, called `kind` in errors, allows the user
-/// `uid` to use, in addition to `primary_id`. A missing file allows no others.
+/// `uid` to use, in addition to `primary_id`. A missing file allows no others. A file larger than
+/// `MAX_POLICY_FILE_BYTES` is an error.
 fn read_allowed_ranges<D: HostId>(
     path: &Path,
     kind: &str,
@@ -241,7 +268,7 @@ fn read_allowed_ranges<D: HostId>(
     username: Option<&str>,
     primary_id: D,
 ) -> Result<AllowedRanges<D>, WorkerOutcome> {
-    let content = match fs::read_to_string(path) {
+    let content = match read_bounded_file(path, MAX_POLICY_FILE_BYTES) {
         Ok(content) => content,
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => {
@@ -1389,6 +1416,53 @@ mod tests {
         );
         let want = format!("failed to read '{}': ", tmp.path().display());
         assert!(detail.unwrap().starts_with(&want));
+    }
+
+    #[test]
+    fn read_bounded_file_enforces_limit_and_utf8() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        let read = |content: &[u8]| {
+            fs::write(&file, content).unwrap();
+            read_bounded_file(&file, 4).map_err(|e| e.kind())
+        };
+        assert_eq!(read(b""), Ok(String::new()));
+        assert_eq!(read(b"abc"), Ok("abc".to_owned()));
+        assert_eq!(read(b"abcd"), Ok("abcd".to_owned()));
+        assert_eq!(read(b"abcde"), Err(ErrorKind::FileTooLarge));
+        assert_eq!(read(b"a\xff"), Err(ErrorKind::InvalidData));
+
+        let kind = |path: &Path| read_bounded_file(path, 4).unwrap_err().kind();
+        assert_eq!(kind(&tmp.path().join("missing")), ErrorKind::NotFound);
+        // An endless file, whose size is reported as 0.
+        assert_eq!(kind(Path::new("/dev/zero")), ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn subid_file_may_be_at_most_1_mib() {
+        const MIB: usize = 1 << 20;
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("subuid");
+        // Reads a file of `len` bytes: one entry, then a comment.
+        let read = |len: usize| {
+            let mut content = "alice:100000:65536\n#".to_owned();
+            content.push_str(&"x".repeat(len - content.len()));
+            fs::write(&file, content).unwrap();
+            read_allowed_ranges(&file, "subuid", HostUid(1000), Some("alice"), HostUid(1000))
+        };
+
+        assert!(read(MIB).unwrap().contains(HostUid(100_000)));
+
+        let (errno, message, detail) = error_parts(read(MIB + 1).unwrap_err());
+        assert_eq!(
+            (errno, message.as_str()),
+            (Errno::FBIG, "failed to read subuid file")
+        );
+        let want = format!(
+            "failed to read '{}': file is larger than 1048576 bytes",
+            file.display()
+        );
+        assert_eq!(detail, Some(want));
     }
 
     #[test]
