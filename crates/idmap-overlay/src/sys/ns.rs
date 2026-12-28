@@ -39,13 +39,21 @@ pub enum ForkResult {
 ///
 /// # Preconditions
 ///
-/// The calling process **must be strictly single-threaded** (as guaranteed by `idmap-overlayd`
-/// and its disposable workers), and the child branch must never unwind past the caller's
-/// `fork_process()` boundary (terminate via [`exit_immediately`]).
+/// The child branch must never unwind past the caller's `fork_process()` boundary (terminate via
+/// [`exit_immediately`]).
+///
+/// The calling process must be single-threaded. This is checked first: `Errno::BUSY` is returned
+/// without forking unless `/proc/self/status` reports exactly one thread, and the call also fails
+/// if that file cannot be read or parsed. The check does not detect tasks sharing this address
+/// space through `clone(CLONE_VM)` without `CLONE_THREAD`, or a call from an async signal handler;
+/// callers must rule those out.
 #[allow(unsafe_code)]
 pub fn fork_process() -> io::Result<ForkResult> {
-    // SAFETY: Caller guarantees the process is single-threaded and handles child termination
-    // via `_exit` without unwinding into parent frames.
+    ensure_single_threaded()?;
+
+    // SAFETY: The check above found no other thread that could hold a lock (e.g. in the allocator)
+    // or start a new thread before the fork. The caller rules out `CLONE_VM` tasks and signal
+    // handlers, and terminates the child via `_exit` without unwinding into parent frames.
     let raw = unsafe { libc::fork() };
     if raw < 0 {
         Err(super::last_os_errno())
@@ -55,6 +63,49 @@ pub fn fork_process() -> io::Result<ForkResult> {
         let pid = Pid::from_raw(raw).ok_or(Errno::IO)?;
         Ok(ForkResult::Parent(pid))
     }
+}
+
+/// Returns `Ok(())` only if the kernel reports exactly one thread in the calling process.
+fn ensure_single_threaded() -> io::Result<()> {
+    let status = std::fs::read("/proc/self/status")
+        .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+    check_single_threaded(&status)
+}
+
+/// Checks raw `/proc/<pid>/status` bytes, returning `Errno::BUSY` unless the thread count is 1 and
+/// `Errno::IO` if there is no valid count.
+///
+/// Decodes lossily because the `Name:` line can hold arbitrary non-UTF-8 bytes.
+fn check_single_threaded(status: &[u8]) -> io::Result<()> {
+    match parse_proc_thread_count(&String::from_utf8_lossy(status)) {
+        Some(1) => Ok(()),
+        Some(_) => Err(Errno::BUSY),
+        None => Err(Errno::IO),
+    }
+}
+
+/// Parses the `Threads:` count from `/proc/<pid>/status` text.
+///
+/// The key is matched exactly at the start of a line. Returns `None` unless there is exactly one
+/// such line, holding a single decimal `u32` without a sign or leading zeros.
+fn parse_proc_thread_count(content: &str) -> Option<u32> {
+    let mut values = content
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter_map(|(key, value)| (key == "Threads").then_some(value));
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+
+    let mut fields = value.split_ascii_whitespace();
+    let field = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let count: u32 = field.parse().ok()?;
+    // `u32::from_str` also accepts a leading `+` and leading zeros.
+    (count.to_string() == field).then_some(count)
 }
 
 /// Immediately terminates the calling process via `_exit(2)` without flushing stdio buffers
@@ -412,9 +463,104 @@ pub fn lookup_username_by_uid(uid: HostUid) -> io::Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
     use rustix::process::getuid;
 
     use super::*;
+
+    #[test]
+    fn parse_proc_thread_count_reads_kernel_output() {
+        // The process name is attacker-controlled; the kernel escapes newlines in it as `\n`.
+        let status = "\
+Name:\tThreads:\t99\\nThreads:\t98
+Umask:\t0022
+State:\tR (running)
+Tgid:\t4242
+Pid:\t4242
+Uid:\t1000\t1000\t1000\t1000
+Threads:\t1
+SigQ:\t0/127448
+Cpus_allowed_list:\t0-7
+";
+        assert_eq!(parse_proc_thread_count(status), Some(1));
+
+        for (status, expected) in [
+            ("Threads:\t0\n", 0),
+            ("Threads:\t2\n", 2),
+            ("Threads:\t10", 10),
+            ("Threads:\t4294967295\n", u32::MAX),
+        ] {
+            assert_eq!(parse_proc_thread_count(status), Some(expected));
+        }
+    }
+
+    #[test]
+    fn parse_proc_thread_count_rejects_missing_duplicate_and_malformed_lines() {
+        for status in [
+            // Missing, or not an exact key match.
+            "",
+            "Name:\tx\nPid:\t1\n",
+            "threads:\t1\n",
+            " Threads:\t1\n",
+            "Threads :\t1\n",
+            "Threads\t1\n",
+            // Duplicate, even when identical or separated by other lines.
+            "Threads:\t1\nThreads:\t1\n",
+            "Threads:\t1\nPid:\t1\nThreads:\t2\n",
+            "Threads:\t1\nPid:\t1\nThreads:\n",
+            // Malformed value.
+            "Threads:\n",
+            "Threads:\t \n",
+            "Threads:\t1 2\n",
+            "Threads:\t+1\n",
+            "Threads:\t-1\n",
+            "Threads:\t01\n",
+            "Threads:\t00\n",
+            "Threads:\t1:\n",
+            "Threads:\t0x1\n",
+            "Threads:\t4294967296\n",
+        ] {
+            assert_eq!(parse_proc_thread_count(status), None, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn check_single_threaded_maps_counts_to_errnos_and_tolerates_non_utf8_name() {
+        assert_eq!(
+            check_single_threaded(b"Name:\t\xff\xfe\nThreads:\t1\n"),
+            Ok(())
+        );
+        assert_eq!(check_single_threaded(b"Threads:\t0\n"), Err(Errno::BUSY));
+        assert_eq!(check_single_threaded(b"Threads:\t2\n"), Err(Errno::BUSY));
+        assert_eq!(check_single_threaded(b"Name:\tx\n"), Err(Errno::IO));
+    }
+
+    #[test]
+    fn fork_process_refuses_to_fork_while_a_second_thread_is_alive() {
+        let barrier = Barrier::new(2);
+        // The scope joins the second thread before the result is asserted.
+        let result = thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                barrier.wait();
+            });
+            barrier.wait();
+            let result = fork_process();
+            if result == Ok(ForkResult::Child) {
+                // Never let a stray child continue running the test harness.
+                exit_immediately(127);
+            }
+            barrier.wait();
+            result
+        });
+
+        if let Ok(ForkResult::Parent(pid)) = result {
+            let _ = waitpid(Some(pid), WaitOptions::empty());
+        }
+        assert_eq!(result, Err(Errno::BUSY));
+    }
 
     #[test]
     fn lookup_username_finds_current_user_and_returns_none_for_unused_uid() {
