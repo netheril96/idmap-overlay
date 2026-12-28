@@ -2,6 +2,7 @@
 //! authorization, `openat2` backing-directory verification, `MOUNT_ATTR_IDMAP` creation,
 //! privileged-FD scrubbing, and `LayerConfigBackend` delegation.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -13,7 +14,7 @@ use idmap_overlay_core::compose::{ComposeError, choose_worker_pause_id, compose_
 use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
 use idmap_overlay_core::mount_policy::{
     MountPolicyError, MountSummary, check_init_path_mounts, evaluate_peer_layer_mounts,
-    is_allowed_fs_magic,
+    has_blocking_init_submount, has_blocking_peer_submount, is_allowed_fs_magic,
 };
 use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
 use idmap_overlay_core::path_policy::{
@@ -422,12 +423,71 @@ fn open_common_base(
     Ok(dir)
 }
 
+/// Checks that nothing is mounted on top of `base_fd` or beneath it in the worker's own mount
+/// namespace. The cloned backing tree does not include such mounts, so it would expose the
+/// directories they cover.
+fn check_init_submounts(
+    base_fd: &OwnedFd,
+    common_base: &Path,
+    inspector: &dyn MountInspector,
+) -> Result<(), WorkerOutcome> {
+    let base_mnt_id = inspector
+        .mnt_id_unique(base_fd.as_fd())
+        .map_err(|e| WorkerOutcome::err(e, format!("get mount ID of common_base failed: {e}")))?;
+    let descendants = inspector
+        .list_descendant_mounts(base_mnt_id, SELF_MNT_NS_ID)
+        .map_err(|e| WorkerOutcome::err(e, format!("listmount on common_base failed: {e}")))?;
+    if has_blocking_init_submount(common_base, &descendants) {
+        return Err(WorkerOutcome::err(
+            Errno::PERM,
+            "common_base has a mount on or beneath it in the daemon's mount namespace",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that no mount in the peer's mount namespace hides part of the layers from the peer, since
+/// the overlay would expose what is underneath.
+///
+/// `layer_mounts` are the mounts that the layers themselves are on, such as Podman's bind mount of
+/// `common_base` onto itself. They are exempt, although the peer chooses them, because the caller
+/// of this function must also check that each layer FD is the same directory, by
+/// `(st_dev, st_ino)`, as the one at its path beneath the daemon's `common_base`. A mount that puts
+/// a different directory at a layer's path fails that check.
+fn check_peer_submounts(
+    layer_mounts: &[MountSummary],
+    layer_paths: &[&Path],
+    common_base: &Path,
+    peer_mnt_ns_id: u64,
+    inspector: &dyn MountInspector,
+) -> Result<(), WorkerOutcome> {
+    let layer_mnt_ids: BTreeSet<u64> = layer_mounts.iter().map(|m| m.mnt_id).collect();
+    let mut descendants = BTreeMap::new();
+    for mnt_id in &layer_mnt_ids {
+        let mounts = inspector
+            .list_descendant_mounts(*mnt_id, peer_mnt_ns_id)
+            .map_err(|e| WorkerOutcome::err(e, format!("listmount on peer layer failed: {e}")))?;
+        descendants.extend(mounts.into_iter().map(|m| (m.mnt_id, m)));
+    }
+    // Exempt the layers' own mounts, as explained above.
+    descendants.retain(|mnt_id, _| !layer_mnt_ids.contains(mnt_id));
+    let descendants: Vec<MountSummary> = descendants.into_values().collect();
+    if has_blocking_peer_submount(common_base, layer_paths, &descendants) {
+        return Err(WorkerOutcome::err(
+            Errno::PERM,
+            "a mount in the peer's mount namespace hides part of common_base",
+        ));
+    }
+    Ok(())
+}
+
 /// Validates every backing directory FD and pins their common ancestor beneath an allow-root.
 ///
 /// Each FD must be on an allowed filesystem mounted in the peer's mount namespace, be a live
 /// directory on one filesystem owned by an authorized UID and GID, and resolve beneath the returned
 /// common-ancestor FD to the same `(st_dev, st_ino)`. In that namespace, `upperdir` and `workdir`
-/// must also share one writable mount.
+/// must also share one writable mount. No other mount may hide part of the layers, in either mount
+/// namespace.
 fn validate_and_prepare_layers_with(
     req: &MountRequestWire,
     recv_fds: &[OwnedFd],
@@ -548,8 +608,18 @@ fn validate_and_prepare_layers_with(
         ));
     }
 
+    check_init_submounts(&base_fd, &common_base, inspector)?;
+    check_peer_submounts(
+        &peer_mounts,
+        &path_refs,
+        &common_base,
+        peer_mnt_ns_id,
+        inspector,
+    )?;
+
     // Verify every layer FD relative to `base_fd` via openat2(RESOLVE_BENEATH |
     // RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV) + exact (st_dev, st_ino) equality.
+    // `check_peer_submounts` relies on this to exempt the mounts that the layers are on.
     let mut rel_paths: Vec<RelPath> = Vec::with_capacity(layer_info.len());
     for (idx, (recv_st, resolved)) in layer_info.iter().enumerate() {
         let rel = relative_to_base(&common_base, resolved).map_err(|e| {
@@ -1201,31 +1271,47 @@ mod tests {
     const EXT4_MAGIC: u64 = 0xEF53;
     const FUSE_MAGIC: u64 = 0x6573_5546;
 
-    /// The peer's mount namespace, with one mount that every FD is on unless mapped to another, and
-    /// the worker's own.
+    /// The peer's mount namespace and the worker's own.
     struct FakeMountInspector {
-        /// Mounts by mount namespace ID and mount ID. In the worker's own namespace, all others are
-        /// beneath the allow-root's mount.
+        /// Mounts by mount namespace ID and mount ID.
         mounts: HashMap<(u64, u64), MountSummary>,
+        /// The mount that each mount is attached to. Those without one are roots.
+        parents: HashMap<(u64, u64), u64>,
         /// Mounts that appear only after mounts have been listed.
         unlisted: HashSet<u64>,
+        /// Mounts whose descendants cannot be listed.
+        list_errors: HashMap<(u64, u64), Errno>,
         mnt_ids: RefCell<HashMap<RawFd, rustix::io::Result<u64>>>,
+        /// The mount of every FD without an entry in `mnt_ids`: those the worker opened itself.
+        opened_mnt_id: u64,
+        /// Mount namespace ID and mount ID of every call to `list_descendant_mounts`.
+        list_calls: RefCell<Vec<(u64, u64)>>,
     }
 
     impl FakeMountInspector {
         const PEER_MNT_ID: u64 = 100;
         const ALLOW_ROOT_MNT_ID: u64 = 200;
 
-        /// Creates an inspector whose peer namespace has only a mount with `sb_magic`.
-        fn new(sb_magic: u64) -> Self {
-            Self {
+        /// Creates an inspector whose peer namespace has only a root mount with `sb_magic`, which
+        /// `peer_fds` are on.
+        fn new(sb_magic: u64, peer_fds: &[OwnedFd]) -> Self {
+            let mut fake = Self {
                 mounts: HashMap::new(),
+                parents: HashMap::new(),
                 unlisted: HashSet::new(),
+                list_errors: HashMap::new(),
                 mnt_ids: RefCell::new(HashMap::new()),
+                opened_mnt_id: Self::ALLOW_ROOT_MNT_ID,
+                list_calls: RefCell::new(Vec::new()),
             }
-            .with_mount(PEER_MNT_NS_ID, Self::PEER_MNT_ID, sb_magic, "/")
+            .with_mount(PEER_MNT_NS_ID, Self::PEER_MNT_ID, sb_magic, "/");
+            for fd in peer_fds {
+                fake = fake.with_mnt_id(fd, Ok(Self::PEER_MNT_ID));
+            }
+            fake
         }
 
+        /// Adds the mount that `root` is on, as the root mount of the worker's namespace.
         fn with_allow_root(self, root: &AllowRoot, sb_magic: u64) -> Self {
             self.with_mnt_id(&root.fd, Ok(Self::ALLOW_ROOT_MNT_ID))
                 .with_mount(
@@ -1236,6 +1322,7 @@ mod tests {
                 )
         }
 
+        /// Adds a mount, attached to the root mount of its namespace unless it is that mount.
         fn with_mount(
             mut self,
             mnt_ns_id: u64,
@@ -1252,6 +1339,13 @@ mod tests {
                 mnt_point: mnt_point.into(),
             };
             self.mounts.insert((mnt_ns_id, mnt_id), mount);
+            let root = match mnt_ns_id {
+                SELF_MNT_NS_ID => Self::ALLOW_ROOT_MNT_ID,
+                _ => Self::PEER_MNT_ID,
+            };
+            if mnt_id != root {
+                self.parents.insert((mnt_ns_id, mnt_id), root);
+            }
             self
         }
 
@@ -1268,6 +1362,16 @@ mod tests {
             self
         }
 
+        fn with_list_error(mut self, mnt_ns_id: u64, mnt_id: u64, errno: Errno) -> Self {
+            self.list_errors.insert((mnt_ns_id, mnt_id), errno);
+            self
+        }
+
+        fn with_opened_mnt_id(mut self, mnt_id: u64) -> Self {
+            self.opened_mnt_id = mnt_id;
+            self
+        }
+
         fn with_mnt_id(self, fd: &OwnedFd, mnt_id: rustix::io::Result<u64>) -> Self {
             self.set_mnt_id(fd, mnt_id);
             self
@@ -1275,6 +1379,11 @@ mod tests {
 
         fn set_mnt_id(&self, fd: &OwnedFd, mnt_id: rustix::io::Result<u64>) {
             self.mnt_ids.borrow_mut().insert(fd.as_raw_fd(), mnt_id);
+        }
+
+        fn is_beneath(&self, mnt_ns_id: u64, mnt_id: u64, ancestor: u64) -> bool {
+            let parent = |id: &u64| self.parents.get(&(mnt_ns_id, *id)).copied();
+            std::iter::successors(parent(&mnt_id), parent).any(|id| id == ancestor)
         }
     }
 
@@ -1284,7 +1393,7 @@ mod tests {
                 .borrow()
                 .get(&fd.as_raw_fd())
                 .copied()
-                .unwrap_or(Ok(Self::PEER_MNT_ID))
+                .unwrap_or(Ok(self.opened_mnt_id))
         }
 
         fn stat_mount(&self, mnt_id: u64, mnt_ns_id: u64) -> rustix::io::Result<MountSummary> {
@@ -1299,12 +1408,18 @@ mod tests {
             mnt_id: u64,
             mnt_ns_id: u64,
         ) -> rustix::io::Result<Vec<MountSummary>> {
+            self.list_calls.borrow_mut().push((mnt_ns_id, mnt_id));
             self.stat_mount(mnt_id, mnt_ns_id)?;
+            if let Some(errno) = self.list_errors.get(&(mnt_ns_id, mnt_id)) {
+                return Err(*errno);
+            }
             Ok(self
                 .mounts
                 .iter()
                 .filter(|((ns, id), _)| {
-                    *ns == mnt_ns_id && *id != mnt_id && !self.unlisted.contains(id)
+                    *ns == mnt_ns_id
+                        && self.is_beneath(*ns, *id, mnt_id)
+                        && !self.unlisted.contains(id)
                 })
                 .map(|(_, mount)| mount.clone())
                 .collect())
@@ -1315,7 +1430,7 @@ mod tests {
     fn check_backing_filesystems_enforces_allowlist() {
         let fds = [open_dir_opath("/").unwrap()];
         let check = |magic| {
-            check_backing_filesystems(&fds, PEER_MNT_NS_ID, &FakeMountInspector::new(magic))
+            check_backing_filesystems(&fds, PEER_MNT_NS_ID, &FakeMountInspector::new(magic, &fds))
         };
 
         // ext4, xfs, btrfs, tmpfs, and zfs.
@@ -1359,7 +1474,7 @@ mod tests {
             fs::File::open(&file).unwrap().into(),
             open_dir_opath(tmp.path()).unwrap(),
         ];
-        let fake = || FakeMountInspector::new(EXT4_MAGIC);
+        let fake = || FakeMountInspector::new(EXT4_MAGIC, &fds);
 
         for (inspector, want_errno, want_message) in [
             (
@@ -1427,7 +1542,7 @@ mod tests {
                 WireOverlayMode::ReadOnly => fds.len(),
                 WireOverlayMode::ReadWrite { .. } => fds.len() - 2,
             };
-            let mut inspector = FakeMountInspector::new(EXT4_MAGIC)
+            let mut inspector = FakeMountInspector::new(EXT4_MAGIC, fds)
                 .with_allow_root(&allow_roots[0], EXT4_MAGIC)
                 .with_mount(PEER_MNT_NS_ID, RO, EXT4_MAGIC, "/ro")
                 .with_read_only(PEER_MNT_NS_ID, RO)
@@ -1495,6 +1610,187 @@ mod tests {
     }
 
     const ZFS_MAGIC: u64 = 0x2FC1_2FC1;
+    const OVERLAYFS_MAGIC: u64 = 0x794C_7630;
+
+    /// A read-write request whose layers are all in the directory `store` beneath the allow-root,
+    /// which is their `common_base`. `store/other` is next to all layers.
+    struct SubmountFixture {
+        _tmp: TempDir,
+        allow_roots: Vec<AllowRoot>,
+        allowed_u: AllowedRanges<HostUid>,
+        allowed_g: AllowedRanges<HostGid>,
+        store: PathBuf,
+        /// `store/l1/diff` as `lowerdir`, then `store/ctr/diff` and `store/ctr/work`.
+        fds: [OwnedFd; 3],
+    }
+
+    impl SubmountFixture {
+        /// Returns `None` as root, like [`own_allowed_ranges`].
+        fn new() -> Option<Self> {
+            let (allowed_u, allowed_g) = own_allowed_ranges()?;
+            let tmp = TempDir::new().unwrap();
+            let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+            let store = allow_roots[0].path.join("store");
+            let fds = ["l1/diff", "ctr/diff", "ctr/work"].map(|name| {
+                let dir = store.join(name);
+                fs::create_dir_all(&dir).unwrap();
+                open_dir_opath(&dir).unwrap()
+            });
+            Some(Self {
+                _tmp: tmp,
+                allow_roots,
+                allowed_u,
+                allowed_g,
+                store,
+                fds,
+            })
+        }
+
+        /// Returns an inspector without any submounts.
+        fn inspector(&self) -> FakeMountInspector {
+            FakeMountInspector::new(EXT4_MAGIC, &self.fds)
+                .with_allow_root(&self.allow_roots[0], EXT4_MAGIC)
+        }
+
+        fn run(&self, inspector: &FakeMountInspector) -> Result<(), (Errno, String)> {
+            match validate_and_prepare_layers_with(
+                &request(WireOverlayMode::ReadWrite { volatile: false }, 1),
+                &self.fds,
+                &self.allow_roots,
+                &self.allowed_u,
+                &self.allowed_g,
+                PEER_MNT_NS_ID,
+                inspector,
+            ) {
+                Ok(_) => Ok(()),
+                Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
+                Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
+            }
+        }
+    }
+
+    #[test]
+    fn mounts_that_hide_no_layer_are_accepted() {
+        const PEER_ROOT: u64 = FakeMountInspector::PEER_MNT_ID;
+        const ALLOW_ROOT: u64 = FakeMountInspector::ALLOW_ROOT_MNT_ID;
+        const EXTRA: u64 = 300;
+        let Some(fixture) = SubmountFixture::new() else {
+            return;
+        };
+        let store = &fixture.store;
+        let [lower, upper, work] = &fixture.fds;
+        let with_peer_mount = |magic, mnt_point: PathBuf| {
+            fixture
+                .inspector()
+                .with_mount(PEER_MNT_NS_ID, EXTRA, magic, mnt_point)
+        };
+
+        for (name, inspector, want_list_calls) in [
+            (
+                "Podman's bind mount of the store onto itself, which all layers are on",
+                with_peer_mount(EXT4_MAGIC, store.clone())
+                    .with_mnt_id(lower, Ok(EXTRA))
+                    .with_mnt_id(upper, Ok(EXTRA))
+                    .with_mnt_id(work, Ok(EXTRA)),
+                vec![(SELF_MNT_NS_ID, ALLOW_ROOT), (PEER_MNT_NS_ID, EXTRA)],
+            ),
+            (
+                "a lowerdir on its own mount, beneath the mount of the other layers",
+                with_peer_mount(EXT4_MAGIC, store.join("l1/diff")).with_mnt_id(lower, Ok(EXTRA)),
+                vec![
+                    (SELF_MNT_NS_ID, ALLOW_ROOT),
+                    (PEER_MNT_NS_ID, PEER_ROOT),
+                    (PEER_MNT_NS_ID, EXTRA),
+                ],
+            ),
+            (
+                "the overlay of another container",
+                with_peer_mount(OVERLAYFS_MAGIC, store.join("other/merged")),
+                vec![(SELF_MNT_NS_ID, ALLOW_ROOT), (PEER_MNT_NS_ID, PEER_ROOT)],
+            ),
+            (
+                "a mount outside common_base",
+                with_peer_mount(FUSE_MAGIC, store.with_file_name("elsewhere")),
+                vec![(SELF_MNT_NS_ID, ALLOW_ROOT), (PEER_MNT_NS_ID, PEER_ROOT)],
+            ),
+            (
+                // Listing from the allow-root's mount instead would include this one.
+                "a filesystem mounted at common_base, which the daemon opened",
+                fixture
+                    .inspector()
+                    .with_mount(SELF_MNT_NS_ID, EXTRA, ZFS_MAGIC, store)
+                    .with_opened_mnt_id(EXTRA),
+                vec![(SELF_MNT_NS_ID, EXTRA), (PEER_MNT_NS_ID, PEER_ROOT)],
+            ),
+        ] {
+            assert_eq!(fixture.run(&inspector), Ok(()), "{name}");
+            assert_eq!(*inspector.list_calls.borrow(), want_list_calls, "{name}");
+        }
+    }
+
+    #[test]
+    fn mounts_that_may_hide_part_of_a_layer_are_rejected_in_both_namespaces() {
+        const EXTRA: u64 = 300;
+        let Some(fixture) = SubmountFixture::new() else {
+            return;
+        };
+        let store = &fixture.store;
+
+        for (mnt_ns_id, magic, mnt_point) in [
+            // On `common_base`, between it and a layer, on a layer, and beneath a layer.
+            (PEER_MNT_NS_ID, OVERLAYFS_MAGIC, store.clone()),
+            (PEER_MNT_NS_ID, OVERLAYFS_MAGIC, store.join("ctr")),
+            (PEER_MNT_NS_ID, OVERLAYFS_MAGIC, store.join("l1/diff")),
+            (PEER_MNT_NS_ID, OVERLAYFS_MAGIC, store.join("l1/diff/etc")),
+            // Next to all layers, but not an overlay.
+            (PEER_MNT_NS_ID, EXT4_MAGIC, store.join("other")),
+            // In the daemon's namespace, even an overlay next to all layers is rejected.
+            (SELF_MNT_NS_ID, EXT4_MAGIC, store.clone()),
+            (SELF_MNT_NS_ID, OVERLAYFS_MAGIC, store.join("other/merged")),
+        ] {
+            let want = match mnt_ns_id {
+                SELF_MNT_NS_ID => {
+                    "common_base has a mount on or beneath it in the daemon's mount namespace"
+                }
+                _ => "a mount in the peer's mount namespace hides part of common_base",
+            };
+            let inspector =
+                fixture
+                    .inspector()
+                    .with_mount(mnt_ns_id, EXTRA, magic, mnt_point.clone());
+            assert_eq!(
+                fixture.run(&inspector),
+                Err((Errno::PERM, want.to_owned())),
+                "{magic:#x} at {mnt_point:?} in namespace {mnt_ns_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_to_list_submounts_rejects_the_request() {
+        let Some(fixture) = SubmountFixture::new() else {
+            return;
+        };
+        for (mnt_ns_id, mnt_id, want) in [
+            (
+                SELF_MNT_NS_ID,
+                FakeMountInspector::ALLOW_ROOT_MNT_ID,
+                "listmount on common_base failed",
+            ),
+            (
+                PEER_MNT_NS_ID,
+                FakeMountInspector::PEER_MNT_ID,
+                "listmount on peer layer failed",
+            ),
+        ] {
+            let inspector = fixture
+                .inspector()
+                .with_list_error(mnt_ns_id, mnt_id, Errno::TOOBIG);
+            let (errno, message) = fixture.run(&inspector).unwrap_err();
+            assert_eq!(errno, Errno::TOOBIG);
+            assert!(message.starts_with(want), "got: {message}");
+        }
+    }
 
     /// Result of [`run_open_common_base`]: the identity of the opened directory, or the error.
     type OpenedBase = Result<(u64, u64), (Errno, String)>;
@@ -1560,7 +1856,7 @@ mod tests {
         const AUTOFS_MAGIC: u64 = 0x0187;
         for (magic, hex) in [(FUSE_MAGIC, "0x65735546"), (AUTOFS_MAGIC, "0x187")] {
             // The peer's mount is allowed, so only the allow-root's own mount can be at fault.
-            let inspector = FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&root, magic);
+            let inspector = FakeMountInspector::new(EXT4_MAGIC, &[]).with_allow_root(&root, magic);
             let (result, opened) = run_open_common_base(&root, "a/b", &inspector, None);
             let want = format!("allow-root: filesystem is not allowed (magic {hex})");
             assert_eq!(result, Err((Errno::PERM, want)));
@@ -1572,7 +1868,7 @@ mod tests {
     fn open_common_base_uses_one_lookup_and_never_retries_unless_a_mount_is_in_the_way() {
         let tmp = TempDir::new().unwrap();
         let root = open_root_with_nested_dirs(&tmp);
-        let inspector = FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&root, EXT4_MAGIC);
+        let inspector = FakeMountInspector::new(EXT4_MAGIC, &[]).with_allow_root(&root, EXT4_MAGIC);
 
         for (rel, want) in [
             ("a/b", Ok(dir_identity(&root.path.join("a/b")))),
@@ -1593,7 +1889,7 @@ mod tests {
         let root = open_root_with_nested_dirs(&tmp);
         // Returns an inspector with a mount at `at`, which the path to `common_base` crosses.
         let with_crossed = |at: &str, magic: u64| {
-            FakeMountInspector::new(EXT4_MAGIC)
+            FakeMountInspector::new(EXT4_MAGIC, &[])
                 .with_allow_root(&root, EXT4_MAGIC)
                 .with_mount(SELF_MNT_NS_ID, CROSSED_MNT_ID, magic, root.path.join(at))
         };
@@ -1653,12 +1949,13 @@ mod tests {
         fs::write(&regular_file, b"not-a-dir").unwrap();
         let allow_roots = open_allow_roots(std::slice::from_ref(&allowed_dir)).unwrap();
 
-        let inspector =
-            FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&allow_roots[0], EXT4_MAGIC);
         let assert_rejected = |fd: OwnedFd, want_errno: Errno, want_message: &str| {
+            let fds = [fd];
+            let inspector = FakeMountInspector::new(EXT4_MAGIC, &fds)
+                .with_allow_root(&allow_roots[0], EXT4_MAGIC);
             match validate_and_prepare_layers_with(
                 &req,
-                &[fd],
+                &fds,
                 &allow_roots,
                 &allowed_u,
                 &allowed_g,
@@ -1712,7 +2009,7 @@ mod tests {
             &allowed_u,
             &allowed_g,
             PEER_MNT_NS_ID,
-            &FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&allow_roots[0], EXT4_MAGIC),
+            &FakeMountInspector::new(EXT4_MAGIC, &fds).with_allow_root(&allow_roots[0], EXT4_MAGIC),
         )
         .unwrap();
 

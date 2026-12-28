@@ -124,23 +124,34 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
 
 ### Phase A — Validation & Idmap Attachment (in `init_user_ns`, forked disposable worker)
 
-1. Set `SO_RCVTIMEO` / `SO_SNDTIMEO` (`--io-timeout-ms`, default `5000 ms`) on the accepted client socket `cfd`.
-2. Receive `MountRequestWire` + `SCM_RIGHTS` layer FDs via `recv_with_fds` (`RECV_FD_SLOTS = 253`, `MSG_CMSG_CLOEXEC`, rejecting `MSG_TRUNC`, `MSG_CTRUNC`, and excess FDs with zero FD leaks).
+1. `prctl(PR_SET_DUMPABLE, 0)`, then set `SO_RCVTIMEO` / `SO_SNDTIMEO` (`--io-timeout-ms`, default `5000 ms`) on the accepted client socket `cfd`.
+2. Receive `MountRequestWire` + `SCM_RIGHTS` layer FDs via `recv_with_fds` (`RECV_FD_SLOTS = 253`, `MSG_CMSG_CLOEXEC`, rejecting `MSG_TRUNC`, `MSG_CTRUNC`, and excess FDs with zero FD leaks), decode it, and check the FD count.
+   - Then refuse the request (`EPERM`) unless `/proc/sys/fs/suid_dumpable` is `0` or `2`. The daemon also checks this at startup. The worker checks it only after receiving, because closing a socket with unread data would reset the connection and lose the reply.
 3. Authenticate peer via `SO_PEERCRED` + `SO_PEERPIDFD`:
    - Reject `cred.uid == 0` (`EPERM`).
-   - Bracket reading `/proc/<pid>/{uid_map,gid_map}` and opening `/proc/<pid>/ns/user` (`O_RDONLY | O_CLOEXEC`) with `pidfd_is_alive(&pidfd)` checks **before and after** to eliminate PID-reuse races.
-   - Parse `/etc/subuid` and `/etc/subgid` (keyed by `cred.uid` + optional `getpwuid_r(cred.uid)` username), compose `U_map` UID & GID maps, and compute `WorkerPauseCreds { uid, gid }`.
+   - Read `/proc/<pid>/{uid_map,gid_map,status}` between two `pidfd_is_alive(&pidfd)` checks to eliminate PID-reuse races, and between two openings of the peer's user and mount namespaces (`PIDFD_GET_USER_NAMESPACE`, `PIDFD_GET_MNT_NAMESPACE`). Both openings must give the same namespaces (`st_dev`, `st_ino`), so the maps and capabilities belong to the returned `peer_uns_fd`.
+   - Reject a peer in the daemon's own user namespace (`/proc/self/ns/user`), whose effective UID is no longer `cred.uid`, or whose `CapEff` lacks any of `REQUIRED_PEER_CAPS` (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SETGID`, `CAP_SETUID`, `CAP_SYS_ADMIN`). `NoNewPrivs` is allowed, since rootless Podman can run with it.
+   - Get the unique ID of the peer's mount namespace (`NS_GET_MNTNS_ID`) for the mount checks below.
+   - Parse `/etc/subuid` and `/etc/subgid` (keyed by `cred.uid` + optional `getpwuid_r(cred.uid)` username), compose `U_map` UID & GID maps, and compute `WorkerPauseCreds { uid, gid, caps_mask }`, where `caps_mask` is the peer's `CapEff`.
 4. Validate every received layer FD:
+   - Before any other access, look up the mount of **every** FD in the peer's mount namespace (`statx(STATX_MNT_ID_UNIQUE)` + `statmount`), and require `ext4`, `xfs`, `btrfs`, `tmpfs`, or `zfs`. This does not contact a FUSE server. `upperdir` and `workdir` must be on the same mount, and it must not be read-only.
    - `fstat(fd)`: must be `S_ISDIR`, `st_nlink > 0`, same `st_dev` across all layer FDs, and `(st_uid, st_gid) ∈ allowed`.
    - Resolve `/proc/self/fd/<fd>` via `readlink`, reject unlinked/deleted (`st_nlink == 0` or trailing `" (deleted)"`).
    - Compute `common_base = compute_common_ancestor(&paths)` and match against canonicalized `--allow-root` entries (`match_allow_root`).
-   - Re-open `base_fd = openat2_dir_beneath(&allow_root_fd, &rel_base, false)` (`O_PATH | O_DIRECTORY | O_CLOEXEC`, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and verify `fstat(&base_fd)` (`S_ISDIR`, `st_nlink > 0`, `st_dev == common_dev`, `(st_uid, st_gid) ∈ allowed`).
+   - Re-open `base_fd` beneath `allow_root_fd` (`open_common_base`; `O_PATH | O_DIRECTORY | O_CLOEXEC`, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) without looking up a path on a filesystem that is not allowed:
+     - Check the filesystem of `allow_root_fd`, then try the whole path with `RESOLVE_NO_XDEV`.
+     - On `EXDEV`, check all mounts on the path with `listmount` + `statmount`. Then open one component at a time, omitting `RESOLVE_NO_XDEV` only for a component that enters another mount, and check that mount before the next lookup.
+   - Verify `fstat(&base_fd)` (`S_ISDIR`, `st_nlink > 0`, `st_dev == common_dev`, `(st_uid, st_gid) ∈ allowed`).
+   - Reject any mount that could hide part of the layers, since the overlay would expose what is underneath (`listmount` + `statmount`):
+     - In the daemon's mount namespace: any mount on top of `base_fd` or beneath it.
+     - In the peer's: any mount at or beneath `common_base` that is at, above, or beneath a layer, and any other mount there that is not `overlayfs`. The layers' own mounts are exempt, such as Podman's bind mount of `<graphroot>/overlay` onto itself. `overlayfs` next to the layers is allowed because other containers' `merged` mounts are there.
    - For each layer path, re-open `check_fd = openat2_dir_beneath(&base_fd, &rel, true)` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) and verify `(check_st.st_dev, check_st.st_ino) == (recv_st.st_dev, recv_st.st_ino)`.
 5. Create throwaway `U_map` via `create_mapping_userns` (`fork()` helper with `PR_SET_PDEATHSIG(SIGKILL)` + `getppid()` check + `unshare(CLONE_NEWUSER)` + pipe handshake; parent writes `/proc/<helper>/{uid,gid}_map`, opens `/proc/<helper>/ns/user`, closes pipe, reaps helper).
 6. Create detached idmapped tree directly from `base_fd`:
-   - `idmap_tfd = open_tree(&base_fd, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH)`
-   - `mount_setattr_idmap(&idmap_tfd, "", AT_EMPTY_PATH, MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV, &umap_fd)`
-   - Drop `umap_fd`, `base_fd`, `pidfd`, all `allow_root_fds`, and all `recv_fds` **before** calling `LayerConfigBackend::configure_and_mount`.
+   - `idmap_tfd = open_tree(&base_fd, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH | AT_NO_AUTOMOUNT)`
+   - `mount_setattr_idmap(&idmap_tfd, "", AT_EMPTY_PATH, MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSYMFOLLOW, &umap_fd)`
+     - `NOSYMFOLLOW` applies to layer path lookups on this mount. Symlinks inside the resulting overlay still work.
+   - Drop `umap_fd`, `base_fd`, all `allow_root_fds`, and all `recv_fds` **before** calling `LayerConfigBackend::configure_and_mount`.
 
 ### Phase B — `PrivMount612::configure_and_mount` (Irreversible Drop into `U1` + `overlayfs`)
 
@@ -148,25 +159,27 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
    - Isolates the worker's mount table from host `shared` mount propagation (e.g., `shared:157` under systemd) so attaching `idmap_tfd` onto `--priv-mp` is invisible to the rest of the system.
 2. **`move_mount(&idmap_tfd, "", AT_FDCWD, priv_mp, MOVE_MOUNT_F_EMPTY_PATH)` + drop `idmap_tfd`**:
    - Required on Linux 6.12 because `overlayfs` does not yet support `FSCONFIG_SET_FD` (calling `FSCONFIG_SET_FD` on `lowerdir+` / `upperdir` / `workdir` returns `EINVAL`; `FSCONFIG_SET_STRING` requires paths reachable in the mount table).
-3. **Irreversible transition into `U1` (`peer_uns_fd`)**:
-   - `chdir("/")` (releases any host CWD reference).
+3. **`chdir(priv_mp)` + `pivot_root(".", ".")` + `umount2(".", MNT_DETACH)` + `chdir("/")`**:
+   - Makes the idmapped tree the worker's root and detaches the host root, so layer paths cannot resolve outside it.
+   - Must happen before `setns`: after the second `unshare(CLONE_NEWNS)` below, the inherited mounts are `MNT_LOCKED` and `pivot_root` rejects them.
+4. **Irreversible transition into `U1` (`peer_uns_fd`)**:
    - `prctl(PR_SET_DUMPABLE, 0)` (prevents `ptrace` attachment by the peer once we share `U1`).
    - `setgroups(0, NULL)` (drops host supplementary groups).
    - `setns(peer_uns_fd, CLONE_NEWUSER)` + drop `peer_uns_fd` (grants full permitted/effective capabilities **within `U1` only** while permanently shedding all `init_user_ns` capabilities).
    - `prctl(PR_SET_KEEPCAPS, 1)` -> `setresgid(worker_gid)` -> `setresuid(worker_uid)`:
      - Retains `U1` permitted capabilities across switching to non-zero `worker_uid` (critical for `--userns=keep-id` where `worker_uid = g(0) = 1` and `--userns=auto` where `worker_uid = g(0) = 1000`).
-   - `prctl(PR_SET_DUMPABLE, 0)` (re-applied because `setresuid` can reset dumpability).
-   - `capset`: copy `permitted` -> `effective` inside `U1` (so `fsopen("overlay")` and `overlayfs` `ofs->creator_cred` have `U1`-scoped `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_MKNOD`!).
+   - `prctl(PR_SET_DUMPABLE, 0)` after each of `setns`, `setresgid`, and `setresuid`, because each can reset the flag to `fs.suid_dumpable`. With `fs.suid_dumpable=1`, a process in `U1` could trace the worker between a call and its `prctl`, which is why that mode is refused.
+   - `capset`: reduce `permitted` and `effective` to `MINIMAL_OVERLAY_CAPS & caps_mask` and clear `inheritable`. `overlayfs` keeps these `U1`-scoped capabilities in `ofs->creator_cred`. `MINIMAL_OVERLAY_CAPS` is `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SYS_ADMIN`, `CAP_MKNOD`, and `CAP_SETFCAP`.
    - `prctl(PR_SET_KEEPCAPS, 0)` (clears `SECURE_KEEP_CAPS` before `fsopen` so `ofs->creator_cred` is clean).
    - **Second `unshare(CLONE_NEWNS)` inside `U1`**:
      - Essential! `fsopen("overlay")` + `fsmount()` requires `current->nsproxy->mnt_ns->user_ns == current_user_ns()` (`U1`). Without this second `unshare(CLONE_NEWNS)`, the mount namespace is still owned by `init_user_ns` and `overlayfs` fails or degrades to `EROFS`.
-4. **Instantiate `overlayfs` (`sb->s_user_ns == U1`)**:
+5. **Instantiate `overlayfs` (`sb->s_user_ns == U1`)**:
    - `fsopen("overlay", FSOPEN_CLOEXEC)`
-   - `fsconfig_set_string("lowerdir+", priv_mp.join(rel))` for each lowerdir (plus `"upperdir"`, `"workdir"`, optional `"volatile"` for `ReadWrite`).
+   - `fsconfig_set_string("lowerdir+", "/" + rel)` for each lowerdir (plus `"upperdir"`, `"workdir"`, optional `"volatile"` for `ReadWrite`).
    - `fsconfig_set_flag("userxattr")` — **mandatory** because `trusted.overlay.*` xattrs require `init_user_ns` `CAP_SYS_ADMIN`; `userxattr` uses `user.overlay.*` xattrs, which work unprivileged inside `U1`.
    - `fsconfig_create()` — creates the `overlayfs` superblock with `sb->s_user_ns == U1` and `ofs->creator_cred` at `(worker_uid, worker_gid)` in `U1`. (If mounted in `init_user_ns`, `overlayfs` cannot reconcile `init_user_ns` `ofs->creator_cred` with `U1` callers or silently falls back to `EROFS`.)
    - `fsmount(FSMOUNT_CLOEXEC, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV [| MOUNT_ATTR_RDONLY])` -> produces a detached mount FD (`ovl_mntfd`) with `mnt_ns == NULL` (`seq_origin == 0`), which Linux allows the peer in `U1` to attach into `U1`'s mount namespace (`M1`) via `move_mount(ovl_mntfd, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH)`!
-5. Send `MountResponseWire::Ok` + `[ovl_mntfd]` over `cfd` and `_exit(0)` (kernel tears down the ephemeral private mount namespaces and unmounts `priv_mp` automatically when the worker exits).
+6. Send `MountResponseWire::Ok` + `[ovl_mntfd]` over `cfd` and `_exit(0)` (kernel tears down the ephemeral private mount namespaces and unmounts `priv_mp` automatically when the worker exits).
 
 ---
 
