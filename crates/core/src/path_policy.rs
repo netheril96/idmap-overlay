@@ -205,7 +205,11 @@ pub(crate) fn reject_forbidden_chars(s: &str) -> Result<(), PathPolicyError> {
     Ok(())
 }
 
-fn parse_clean_abs_components(path: &Path) -> Result<Vec<&str>, PathPolicyError> {
+/// Parses a clean absolute path into its components, returning an empty vector for `/`.
+///
+/// Trailing slashes are ignored. Rejects non-absolute paths and paths containing `.`, `..`, empty
+/// components (`//`), backslashes, `,`, `:`, ASCII control characters, or invalid UTF-8.
+pub fn parse_clean_abs_components(path: &Path) -> Result<Vec<&str>, PathPolicyError> {
     let s = path.to_str().ok_or(PathPolicyError::InvalidUtf8)?;
     reject_forbidden_chars(s)?;
     if !s.starts_with('/') {
