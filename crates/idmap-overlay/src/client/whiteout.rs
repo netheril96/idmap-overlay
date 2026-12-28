@@ -7,8 +7,11 @@
 //!
 //! Native kernel `overlayfs` only recognizes `char 0,0` nodes and `user.overlay.opaque="y"`.
 //! This module normalizes each `lowerdir` (never `upperdir` or `workdir`) in place inside the
-//! caller's namespace before mounting, stamping `user.idmap-overlay.wh-v1="1"` on the layer root
-//! so subsequent mounts hit an `O(1)` lock-free `fgetxattr` fast path.
+//! caller's namespace before mounting, and records that in an xattr so that subsequent mounts hit
+//! an `O(1)` lock-free fast path.
+//!
+//! The xattr is on the parent of the layer root, because an image can set any `user.*` xattr on
+//! the layer root itself.
 
 use std::ffi::CString;
 use std::fs;
@@ -16,17 +19,19 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RawDir, Timespec, Timestamps, XattrFlags,
-    fgetxattr, flock, fsetxattr, fstat, futimens, mknodat, openat, statat, unlinkat,
+    AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RawDir, Statx, StatxFlags, Timespec,
+    Timestamps, XattrFlags, fgetxattr, flock, fremovexattr, fsetxattr, fstat, futimens, mknodat,
+    openat, statat, statx, unlinkat,
 };
-use rustix::io::Errno;
+use rustix::io::{self, Errno};
+use rustix::path::Arg;
 
 use crate::client::ClientError;
 
-/// Layer-root extended attribute marking a `lowerdir` as normalized to native kernel whiteouts.
-pub const WHITEOUT_MARKER_XATTR: &str = "user.idmap-overlay.wh-v1";
+/// Marker that older versions set on the layer root itself. It is never trusted, because an image
+/// can contain it, and is removed when the layer is normalized.
+pub const LEGACY_WHITEOUT_MARKER_XATTR: &str = "user.idmap-overlay.wh-v1";
 
-const WHITEOUT_MARKER_VALUE: &[u8] = b"1";
 const OVERLAY_OPAQUE_XATTR: &str = "user.overlay.opaque";
 const OVERLAY_OPAQUE_VALUE: &[u8] = b"y";
 
@@ -65,12 +70,93 @@ enum WhiteoutAction {
     Entry(CString),
 }
 
-fn has_whiteout_marker(fd: BorrowedFd<'_>) -> bool {
-    let mut buf = [0u8; 8];
-    matches!(
-        fgetxattr(fd, WHITEOUT_MARKER_XATTR, &mut buf),
-        Ok(n) if &buf[..n] == WHITEOUT_MARKER_VALUE
-    )
+/// Returns the name of the xattr, set on the parent of a layer root, that marks the layer root with
+/// inode number `ino` as normalized.
+#[must_use]
+pub fn whiteout_marker_xattr_for_inode(ino: u64) -> String {
+    format!("user.idmap-overlay.wh-v1.{ino:x}")
+}
+
+/// Returns the value that the marker of the layer root `fd` must have to be valid.
+///
+/// It identifies the inode by its creation time, so that a marker left behind by a deleted layer
+/// does not apply to a new one that reuses the inode number. If the filesystem does not report
+/// creation times, the value has the `ctime` instead, and any change to the inode invalidates the
+/// marker.
+pub fn whiteout_marker_value_for_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
+    let stx = statx(
+        fd,
+        c"",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::CTIME | StatxFlags::BTIME,
+    )?;
+    Ok(marker_value_from_statx(&stx))
+}
+
+fn marker_value_from_statx(stx: &Statx) -> Vec<u8> {
+    let (kind, time) = if stx.stx_mask & StatxFlags::BTIME.bits() != 0 {
+        ('b', &stx.stx_btime)
+    } else {
+        ('c', &stx.stx_ctime)
+    };
+    format!("v2:{kind}:{}.{}", time.tv_sec, time.tv_nsec).into_bytes()
+}
+
+/// The marker xattr of one layer root, on the parent directory.
+struct ParentMarker {
+    parent_fd: OwnedFd,
+    xattr: String,
+}
+
+impl ParentMarker {
+    /// Returns whether the layer root `root_fd` is marked as normalized.
+    fn is_valid(&self, root_fd: BorrowedFd<'_>) -> io::Result<bool> {
+        let expected = whiteout_marker_value_for_fd(root_fd)?;
+        let mut buf = [0u8; 64];
+        let read = fgetxattr(&self.parent_fd, &self.xattr, &mut buf);
+        marker_read_matches(read.map(|n| &buf[..n]), &expected)
+    }
+
+    /// Marks the layer root `root_fd` as normalized, if the parent can store the marker.
+    ///
+    /// Must be called after the last change to the layer root, which may alter its `ctime`.
+    fn stamp(&self, root_fd: BorrowedFd<'_>) -> io::Result<()> {
+        let value = whiteout_marker_value_for_fd(root_fd)?;
+        tolerate_unstampable_parent(fsetxattr(
+            &self.parent_fd,
+            &self.xattr,
+            &value,
+            XattrFlags::empty(),
+        ))
+    }
+}
+
+/// Interprets the result of reading a marker. Errors that only mean that there is no usable marker
+/// count as a mismatch, including `ERANGE` for a value longer than any valid one.
+fn marker_read_matches(read: io::Result<&[u8]>, expected: &[u8]) -> io::Result<bool> {
+    match read {
+        Ok(value) => Ok(value == expected),
+        Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::RANGE | Errno::ACCESS | Errno::PERM) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Ignores errors that mean the parent directory cannot store a marker. The layer is already
+/// normalized by then, so the only consequence is that the next mount scans it again.
+fn tolerate_unstampable_parent(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Err(
+            Errno::ROFS
+            | Errno::ACCESS
+            | Errno::PERM
+            | Errno::OPNOTSUPP
+            | Errno::NOSPC
+            | Errno::DQUOT,
+        ) => Ok(()),
+        other => other,
+    }
 }
 
 fn classify_whiteout_name(name: &[u8]) -> Option<WhiteoutAction> {
@@ -97,14 +183,39 @@ struct DirFrame {
     pending_subdirs: Vec<CString>,
 }
 
-fn open_subdir(parent_fd: BorrowedFd<'_>, name: &CString) -> Result<OwnedFd, ClientError> {
+fn open_dir_nofollow(dir_fd: impl AsFd, path: impl Arg) -> io::Result<OwnedFd> {
     openat(
-        parent_fd,
-        name,
+        dir_fd,
+        path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| {
+}
+
+/// Opens the layer root at the canonical path `canon`, along with its marker.
+///
+/// There is no marker if `canon` is `/`, if the parent directory is not readable, or if it is on
+/// another filesystem, where the inode number would not identify the layer root.
+fn open_layer_root(canon: &Path) -> io::Result<(OwnedFd, Option<ParentMarker>)> {
+    let (Some(parent), Some(name)) = (canon.parent(), canon.file_name()) else {
+        return Ok((open_dir_nofollow(CWD, canon)?, None));
+    };
+    let parent_fd = match open_dir_nofollow(CWD, parent) {
+        Ok(fd) => fd,
+        Err(Errno::ACCESS | Errno::PERM) => return Ok((open_dir_nofollow(CWD, canon)?, None)),
+        Err(e) => return Err(e),
+    };
+    let root_fd = open_dir_nofollow(&parent_fd, name)?;
+    let root_st = fstat(&root_fd)?;
+    let marker = (fstat(&parent_fd)?.st_dev == root_st.st_dev).then(|| ParentMarker {
+        parent_fd,
+        xattr: whiteout_marker_xattr_for_inode(root_st.st_ino),
+    });
+    Ok((root_fd, marker))
+}
+
+fn open_subdir(parent_fd: BorrowedFd<'_>, name: &CString) -> Result<OwnedFd, ClientError> {
+    open_dir_nofollow(parent_fd, name).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to open subdirectory '{}' during whiteout normalization: {e}",
             name.to_string_lossy()
@@ -112,38 +223,22 @@ fn open_subdir(parent_fd: BorrowedFd<'_>, name: &CString) -> Result<OwnedFd, Cli
     })
 }
 
-fn handle_marker_stamp_result(
-    res: rustix::io::Result<()>,
-    converted_count: usize,
-    canon: &Path,
-) -> Result<(), ClientError> {
-    match res {
-        Ok(()) => Ok(()),
-        Err(Errno::ROFS | Errno::ACCESS | Errno::PERM | Errno::OPNOTSUPP)
-            if converted_count == 0 =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(ClientError::Runtime(format!(
-            "failed to stamp {WHITEOUT_MARKER_XATTR} on lowerdir '{}': {e}",
-            canon.display()
-        ))),
-    }
-}
-
 /// Normalizes AUFS `.wh.*` whiteouts inside a single `lowerdir` to native kernel `overlayfs`
 /// `char 0,0` whiteouts and `user.overlay.opaque="y"` xattrs.
 ///
 /// Must ONLY be called on `lowerdir`s (never `upperdir` or `workdir`).
 ///
-/// Fast path: lock-free `fgetxattr(WHITEOUT_MARKER_XATTR) == b"1"` returns immediately without
-/// acquiring `flock` or walking the directory tree.
+/// Fast path: if the parent directory has a valid marker for this layer root, returns immediately
+/// without acquiring `flock` or walking the directory tree. A marker on the layer root itself is
+/// ignored.
 ///
 /// Slow path: acquires an exclusive `flock` on the canonicalized layer root, re-checks the marker,
 /// walks the tree iteratively using `O(tree depth)` open file descriptors without following
 /// symlinks, performs crash-safe conversions (`mknodat` before `unlinkat`), restores modified
-/// directory `(atime, mtime)`, and stamps `user.idmap-overlay.wh-v1="1"`. Fails closed without
-/// stamping the marker on any conversion error.
+/// directory `(atime, mtime)`, removes [`LEGACY_WHITEOUT_MARKER_XATTR`] from the layer root, and
+/// stamps the marker on the parent directory. Fails closed without stamping the marker on any
+/// conversion error. If the parent directory cannot hold a marker, the layer is still normalized,
+/// but every mount takes the slow path.
 pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
     let canon = fs::canonicalize(lower_path).map_err(|e| {
         ClientError::Runtime(format!(
@@ -152,21 +247,24 @@ pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
         ))
     })?;
 
-    let root_fd = openat(
-        CWD,
-        &canon,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| {
+    let (root_fd, parent_marker) = open_layer_root(&canon).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to open lowerdir '{}' for whiteout normalization: {e}",
             canon.display()
         ))
     })?;
+    let is_normalized = || match &parent_marker {
+        Some(marker) => marker.is_valid(root_fd.as_fd()).map_err(|e| {
+            ClientError::Runtime(format!(
+                "failed to read the whiteout marker of lowerdir '{}': {e}",
+                canon.display()
+            ))
+        }),
+        None => Ok(false),
+    };
 
     // Fast path: already normalized.
-    if has_whiteout_marker(root_fd.as_fd()) {
+    if is_normalized()? {
         return Ok(());
     }
 
@@ -179,16 +277,14 @@ pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
     })?;
 
     // Double-check under exclusive lock in case a peer just finished normalizing.
-    if has_whiteout_marker(root_fd.as_fd()) {
+    if is_normalized()? {
         return Ok(());
     }
 
     let mut dirent_buf: Vec<u8> = Vec::with_capacity(INITIAL_DIRENT_BUF_CAP);
-    let mut converted_count: usize = 0;
 
     // Iterative DFS holding at most `O(tree depth)` open directory FDs at once (never `O(breadth)`).
-    let (root_converted, mut root_pending) = process_dir(root_fd.as_fd(), &mut dirent_buf)?;
-    converted_count = converted_count.saturating_add(root_converted);
+    let mut root_pending = process_dir(root_fd.as_fd(), &mut dirent_buf)?;
 
     let mut stack: Vec<DirFrame> = Vec::new();
     loop {
@@ -205,8 +301,7 @@ pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
             break;
         };
 
-        let (child_converted, child_pending) = process_dir(child_fd.as_fd(), &mut dirent_buf)?;
-        converted_count = converted_count.saturating_add(child_converted);
+        let child_pending = process_dir(child_fd.as_fd(), &mut dirent_buf)?;
         if !child_pending.is_empty() {
             stack.push(DirFrame {
                 fd: child_fd,
@@ -216,19 +311,25 @@ pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
         // Leaf directories drop and close `child_fd` immediately.
     }
 
-    let stamp_res = fsetxattr(
-        &root_fd,
-        WHITEOUT_MARKER_XATTR,
-        WHITEOUT_MARKER_VALUE,
-        XattrFlags::empty(),
-    );
-    handle_marker_stamp_result(stamp_res, converted_count, &canon)
+    // Best effort, because nothing trusts this xattr. It may change the `ctime` of the layer root,
+    // so it must happen before stamping.
+    let _ = fremovexattr(&root_fd, LEGACY_WHITEOUT_MARKER_XATTR);
+
+    if let Some(marker) = &parent_marker {
+        marker.stamp(root_fd.as_fd()).map_err(|e| {
+            ClientError::Runtime(format!(
+                "failed to stamp the whiteout marker of lowerdir '{}': {e}",
+                canon.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn process_dir(
     dir_fd: BorrowedFd<'_>,
     dirent_buf: &mut Vec<u8>,
-) -> Result<(usize, Vec<CString>), ClientError> {
+) -> Result<Vec<CString>, ClientError> {
     let mut pending_subdirs: Vec<CString> = Vec::new();
     let mut candidates: Vec<CString> = Vec::new();
 
@@ -306,11 +407,10 @@ fn process_dir(
     }
 
     if candidates.is_empty() {
-        return Ok((0, pending_subdirs));
+        return Ok(pending_subdirs);
     }
 
     let mut saved_times: Option<Timestamps> = None;
-    let mut converted: usize = 0;
 
     for cand_cstr in candidates {
         let Some(action) = classify_whiteout_name(cand_cstr.as_bytes()) else {
@@ -365,7 +465,6 @@ fn process_dir(
                         cand_cstr.to_string_lossy()
                     ))
                 })?;
-                converted = converted.saturating_add(1);
             }
             WhiteoutAction::Entry(target_cstr) => {
                 // Crash-safe ordering: create char 0,0 whiteout FIRST, then unlink `.wh.<name>`.
@@ -410,7 +509,6 @@ fn process_dir(
                         cand_cstr.to_string_lossy()
                     ))
                 })?;
-                converted = converted.saturating_add(1);
             }
         }
     }
@@ -419,7 +517,7 @@ fn process_dir(
         let _ = futimens(dir_fd, &times);
     }
 
-    Ok((converted, pending_subdirs))
+    Ok(pending_subdirs)
 }
 
 #[cfg(test)]
@@ -429,8 +527,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::thread;
+    use std::time::UNIX_EPOCH;
 
-    use rustix::fs::{getxattr, lstat, utimensat};
+    use rustix::fs::{getxattr, lstat, setxattr, utimensat};
     use tempfile::TempDir;
 
     use super::*;
@@ -442,6 +541,30 @@ mod tests {
             Err(Errno::NODATA) => None,
             Err(e) => panic!("unexpected getxattr({name}) on {}: {e}", path.display()),
         }
+    }
+
+    /// Returns the marker of `layer` on its parent directory.
+    fn read_parent_marker(layer: &Path) -> Option<Vec<u8>> {
+        let xattr = whiteout_marker_xattr_for_inode(lstat(layer).unwrap().st_ino);
+        read_xattr_opt(layer.parent().unwrap(), &xattr)
+    }
+
+    fn assert_marked(layer: &Path) {
+        let fd = open_dir_nofollow(CWD, layer).unwrap();
+        assert_eq!(
+            read_parent_marker(layer),
+            Some(whiteout_marker_value_for_fd(fd.as_fd()).unwrap())
+        );
+        assert_eq!(read_xattr_opt(layer, LEGACY_WHITEOUT_MARKER_XATTR), None);
+    }
+
+    fn assert_char00(path: &Path) {
+        let st = lstat(path).unwrap();
+        assert_eq!(
+            FileType::from_raw_mode(st.st_mode),
+            FileType::CharacterDevice
+        );
+        assert_eq!(st.st_rdev, 0);
     }
 
     fn set_dir_mtime(path: &Path, sec: i64) {
@@ -542,28 +665,22 @@ mod tests {
         assert_eq!(lstat(&sub).unwrap().st_mtime, PINNED_SEC);
         assert_eq!(lstat(&opaq).unwrap().st_mtime, PINNED_SEC);
 
-        // Layer root stamped with marker xattr.
-        assert_eq!(
-            read_xattr_opt(&layer, WHITEOUT_MARKER_XATTR).as_deref(),
-            Some(WHITEOUT_MARKER_VALUE)
-        );
+        assert_marked(&layer);
     }
 
     #[test]
     fn fast_path_skips_rewalk_when_marker_present() {
         let tmp = TempDir::new().unwrap();
         let layer = tmp.path().join("layer");
-        fs::create_dir(&layer).unwrap();
+        let sub = layer.join("sub");
+        fs::create_dir_all(&sub).unwrap();
 
-        // First call stamps `user.idmap-overlay.wh-v1="1"`.
         normalize_lower_whiteouts(&layer).unwrap();
-        assert_eq!(
-            read_xattr_opt(&layer, WHITEOUT_MARKER_XATTR).as_deref(),
-            Some(WHITEOUT_MARKER_VALUE)
-        );
+        assert_marked(&layer);
 
-        // Plant a sentinel 0-byte `.wh.sentinel` AFTER stamping.
-        let sentinel = layer.join(".wh.sentinel");
+        // Plant a sentinel 0-byte `.wh.sentinel` AFTER stamping. It is in a subdirectory because the
+        // marker may depend on the `ctime` of the layer root.
+        let sentinel = sub.join(".wh.sentinel");
         File::create(&sentinel).unwrap();
 
         // Second call MUST short-circuit on the xattr fast path without walking.
@@ -572,7 +689,7 @@ mod tests {
             sentinel.exists(),
             "fast path unexpectedly re-walked stamped layer and converted sentinel"
         );
-        assert!(!layer.join("sentinel").exists());
+        assert!(!sub.join("sentinel").exists());
     }
 
     #[test]
@@ -600,10 +717,7 @@ mod tests {
             FileType::CharacterDevice
         );
         assert_eq!(st.st_rdev, 0);
-        assert_eq!(
-            read_xattr_opt(&layer_ok, WHITEOUT_MARKER_XATTR).as_deref(),
-            Some(WHITEOUT_MARKER_VALUE)
-        );
+        assert_marked(&layer_ok);
 
         // Case 2: Pre-existing regular file `bar` + `.wh.bar` MUST fail closed (EEXIST) without stamping.
         let layer_conflict = tmp.path().join("layer_conflict");
@@ -619,7 +733,7 @@ mod tests {
         );
         assert!(layer_conflict.join(".wh.bar").exists());
         assert_eq!(fs::read(layer_conflict.join("bar")).unwrap(), b"existing");
-        assert_eq!(read_xattr_opt(&layer_conflict, WHITEOUT_MARKER_XATTR), None);
+        assert_eq!(read_parent_marker(&layer_conflict), None);
     }
 
     #[test]
@@ -664,10 +778,7 @@ mod tests {
             read_xattr_opt(&opaq, OVERLAY_OPAQUE_XATTR).as_deref(),
             Some(OVERLAY_OPAQUE_VALUE)
         );
-        assert_eq!(
-            read_xattr_opt(&layer, WHITEOUT_MARKER_XATTR).as_deref(),
-            Some(WHITEOUT_MARKER_VALUE)
-        );
+        assert_marked(&layer);
     }
 
     #[test]
@@ -694,7 +805,7 @@ mod tests {
         assert!(ro_sub.join(".wh.blocked").exists());
         assert!(!ro_sub.join("blocked").exists());
         assert_eq!(
-            read_xattr_opt(&layer, WHITEOUT_MARKER_XATTR),
+            read_parent_marker(&layer),
             None,
             "marker xattr must NOT be stamped after failed conversion"
         );
@@ -731,10 +842,7 @@ mod tests {
             );
             assert_eq!(st.st_rdev, 0);
         }
-        assert_eq!(
-            read_xattr_opt(&layer, WHITEOUT_MARKER_XATTR).as_deref(),
-            Some(WHITEOUT_MARKER_VALUE)
-        );
+        assert_marked(&layer);
     }
 
     #[test]
@@ -779,18 +887,178 @@ mod tests {
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
 
         res.expect("0555 layer with zero whiteouts must return Ok(())");
+    }
 
-        // Also directly test marker-stamp error policy for read-only / no-xattr filesystems.
-        for errno in [Errno::ROFS, Errno::ACCESS, Errno::PERM, Errno::OPNOTSUPP] {
-            assert!(
-                handle_marker_stamp_result(Err(errno), 0, &layer).is_ok(),
-                "{errno} with 0 conversions must succeed"
-            );
-            assert!(
-                handle_marker_stamp_result(Err(errno), 1, &layer).is_err(),
-                "{errno} with >=1 conversions must fail closed"
-            );
+    #[test]
+    fn marker_xattr_name_has_the_inode_number_in_hex() {
+        for (ino, want) in [
+            (0, "user.idmap-overlay.wh-v1.0"),
+            (0xabc, "user.idmap-overlay.wh-v1.abc"),
+            (u64::MAX, "user.idmap-overlay.wh-v1.ffffffffffffffff"),
+        ] {
+            assert_eq!(whiteout_marker_xattr_for_inode(ino), want);
         }
-        assert!(handle_marker_stamp_result(Err(Errno::IO), 0, &layer).is_err());
+    }
+
+    #[test]
+    fn marker_value_has_btime_if_reported_and_ctime_otherwise() {
+        let tmp = TempDir::new().unwrap();
+        let fd = open_dir_nofollow(CWD, tmp.path()).unwrap();
+
+        let want = match fs::metadata(tmp.path()).unwrap().created() {
+            Ok(btime) => {
+                let t = btime.duration_since(UNIX_EPOCH).unwrap();
+                format!("v2:b:{}.{}", t.as_secs(), t.subsec_nanos())
+            }
+            Err(_) => {
+                let st = lstat(tmp.path()).unwrap();
+                format!("v2:c:{}.{}", st.st_ctime, st.st_ctime_nsec)
+            }
+        };
+        assert_eq!(
+            whiteout_marker_value_for_fd(fd.as_fd()).unwrap(),
+            want.as_bytes()
+        );
+
+        let mut stx = statx(&fd, c"", AtFlags::EMPTY_PATH, StatxFlags::CTIME).unwrap();
+        (stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec) = (-5, 7);
+        (stx.stx_ctime.tv_sec, stx.stx_ctime.tv_nsec) = (1_700_000_000, 999_999_999);
+        stx.stx_mask = (StatxFlags::CTIME | StatxFlags::BTIME).bits();
+        assert_eq!(marker_value_from_statx(&stx), b"v2:b:-5.7");
+        stx.stx_mask = StatxFlags::CTIME.bits();
+        assert_eq!(marker_value_from_statx(&stx), b"v2:c:1700000000.999999999");
+    }
+
+    #[test]
+    fn marker_read_treats_missing_or_different_value_as_unmarked_and_propagates_other_errors() {
+        assert_eq!(marker_read_matches(Ok(b"v2:b:1.2"), b"v2:b:1.2"), Ok(true));
+        for value in [&b""[..], b"1", b"v2:b:1.", b"v2:b:1.23", b"v2:c:1.2"] {
+            assert_eq!(marker_read_matches(Ok(value), b"v2:b:1.2"), Ok(false));
+        }
+        for errno in [
+            Errno::NODATA,
+            Errno::OPNOTSUPP,
+            Errno::RANGE,
+            Errno::ACCESS,
+            Errno::PERM,
+        ] {
+            assert_eq!(marker_read_matches(Err(errno), b"v2:b:1.2"), Ok(false));
+        }
+        for errno in [Errno::IO, Errno::BADF] {
+            assert_eq!(marker_read_matches(Err(errno), b"v2:b:1.2"), Err(errno));
+        }
+    }
+
+    #[test]
+    fn stamping_tolerates_only_a_parent_that_cannot_store_the_marker() {
+        assert_eq!(tolerate_unstampable_parent(Ok(())), Ok(()));
+        for errno in [
+            Errno::ROFS,
+            Errno::ACCESS,
+            Errno::PERM,
+            Errno::OPNOTSUPP,
+            Errno::NOSPC,
+            Errno::DQUOT,
+        ] {
+            assert_eq!(tolerate_unstampable_parent(Err(errno)), Ok(()), "{errno}");
+        }
+        for errno in [Errno::IO, Errno::BADF] {
+            assert_eq!(tolerate_unstampable_parent(Err(errno)), Err(errno));
+        }
+    }
+
+    #[test]
+    fn marker_on_layer_root_is_not_trusted_and_is_removed() {
+        let tmp = TempDir::new().unwrap();
+        let layer = tmp.path().join("diff");
+        fs::create_dir(&layer).unwrap();
+        File::create(layer.join(".wh.gone")).unwrap();
+        setxattr(
+            &layer,
+            LEGACY_WHITEOUT_MARKER_XATTR,
+            b"1",
+            XattrFlags::empty(),
+        )
+        .unwrap();
+
+        normalize_lower_whiteouts(&layer).unwrap();
+
+        assert!(!layer.join(".wh.gone").exists());
+        assert_char00(&layer.join("gone"));
+        assert_marked(&layer);
+    }
+
+    #[test]
+    fn stale_marker_of_a_reused_inode_number_triggers_a_new_scan() {
+        let tmp = TempDir::new().unwrap();
+        let layer = tmp.path().join("diff");
+        fs::create_dir(&layer).unwrap();
+        normalize_lower_whiteouts(&layer).unwrap();
+        let xattr = whiteout_marker_xattr_for_inode(lstat(&layer).unwrap().st_ino);
+
+        // The second value is longer than the buffer it is read into.
+        for (name, stale) in [("short", &b"v2:b:1.0"[..]), ("long", &[b'1'; 200])] {
+            File::create(layer.join(format!(".wh.{name}"))).unwrap();
+            setxattr(tmp.path(), &xattr, stale, XattrFlags::REPLACE).unwrap();
+
+            normalize_lower_whiteouts(&layer).unwrap();
+
+            assert!(!layer.join(format!(".wh.{name}")).exists());
+            assert_char00(&layer.join(name));
+            assert_marked(&layer);
+        }
+    }
+
+    #[test]
+    fn unwritable_or_unreadable_parent_still_converts_without_marker() {
+        // Root (CAP_DAC_OVERRIDE) ignores these modes.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+
+        for mode in [0o555, 0o111] {
+            let tmp = TempDir::new().unwrap();
+            let parent = tmp.path().join("parent");
+            let layer = parent.join("diff");
+            fs::create_dir_all(&layer).unwrap();
+            File::create(layer.join(".wh.gone")).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+
+            let has_marker = open_layer_root(&layer).map(|(_, marker)| marker.is_some());
+            let res = normalize_lower_whiteouts(&layer);
+
+            // Restore permissions before assertions so TempDir always cleans up.
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(has_marker, Ok(mode == 0o555), "{mode:o}");
+            res.unwrap();
+            assert!(!layer.join(".wh.gone").exists());
+            assert_char00(&layer.join("gone"));
+            assert_eq!(read_parent_marker(&layer), None, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn filesystem_root_and_mount_point_have_no_marker() {
+        for path in ["/", "/proc"] {
+            let (_, marker) = open_layer_root(Path::new(path)).unwrap();
+            assert!(marker.is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn symlinked_lowerdir_is_marked_on_the_parent_of_its_target() {
+        let tmp = TempDir::new().unwrap();
+        let layer = tmp.path().join("layer/diff");
+        let links = tmp.path().join("l");
+        fs::create_dir_all(&layer).unwrap();
+        fs::create_dir(&links).unwrap();
+        symlink("../layer/diff", links.join("SHORTID")).unwrap();
+
+        normalize_lower_whiteouts(&links.join("SHORTID")).unwrap();
+
+        assert_marked(&layer);
+        let xattr = whiteout_marker_xattr_for_inode(lstat(&layer).unwrap().st_ino);
+        assert_eq!(read_xattr_opt(&links, &xattr), None);
     }
 }

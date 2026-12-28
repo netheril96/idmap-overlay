@@ -18,7 +18,9 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use idmap_overlay::client::ENV_SOCKET_PATH;
-use idmap_overlay::client::whiteout::WHITEOUT_MARKER_XATTR;
+use idmap_overlay::client::whiteout::{
+    LEGACY_WHITEOUT_MARKER_XATTR, whiteout_marker_value_for_fd, whiteout_marker_xattr_for_inode,
+};
 use idmap_overlay::sys::mount::{UnmountFlags, make_mount_tree_private, unmount};
 use idmap_overlay::sys::ns::{
     exit_immediately, fork_process, lookup_username_by_uid, set_dumpable, set_resgid, set_resuid,
@@ -1513,7 +1515,8 @@ fn run_all_u0_scenarios() {
         format!("{ALLOW_ROOT}/t_direct/ctr/diff/opaqdir"),
     );
 
-    // Scenario 13 on-disk check: lower layer2 normalized to char 0,0 + user.overlay.opaque + wh-v1 marker.
+    // Scenario 13 on-disk check: lower layer2 normalized to char 0,0 + user.overlay.opaque, with the marker
+    // xattr on the parent directory.
     assert!(
         !Path::new(&format!(
             "{ALLOW_ROOT}/t_aufs_wh/layer2/diff/wdir/.wh.todel"
@@ -1538,14 +1541,31 @@ fn run_all_u0_scenarios() {
         "aufs_wh lower2 disk opaqdir",
         format!("{ALLOW_ROOT}/t_aufs_wh/layer2/diff/opaqdir"),
     );
-    let mut marker_buf = [0u8; 16];
+    let lower2 = format!("{ALLOW_ROOT}/t_aufs_wh/layer2/diff");
+    let lower2_fd = openat(
+        CWD,
+        &lower2,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let mut marker_buf = [0u8; 64];
     let marker_len = lgetxattr(
-        format!("{ALLOW_ROOT}/t_aufs_wh/layer2/diff"),
-        WHITEOUT_MARKER_XATTR,
+        format!("{ALLOW_ROOT}/t_aufs_wh/layer2"),
+        whiteout_marker_xattr_for_inode(lstat(&lower2).unwrap().st_ino),
         &mut marker_buf,
     )
-    .expect("normalized lower2 should have wh-v1 marker xattr");
-    assert_eq!(&marker_buf[..marker_len], b"1");
+    .expect("parent of normalized lower2 should have marker xattr");
+    let marker = &marker_buf[..marker_len];
+    assert!(marker.starts_with(b"v2:"), "{marker:?}");
+    assert_eq!(
+        marker,
+        whiteout_marker_value_for_fd(lower2_fd.as_fd()).unwrap()
+    );
+    assert_eq!(
+        lgetxattr(&lower2, LEGACY_WHITEOUT_MARKER_XATTR, &mut marker_buf),
+        Err(Errno::NODATA)
+    );
 
     // Stop all 3 daemons cleanly and verify socket unlink semantics.
     main_daemon.stop();

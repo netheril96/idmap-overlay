@@ -12,6 +12,7 @@ All Linux 6.12-specific `overlayfs` mount-configuration mechanics are isolated b
 pub struct WorkerPauseCreds {
     pub uid: PauseUid,
     pub gid: PauseGid,
+    pub caps_mask: u64,
 }
 
 pub trait LayerConfigBackend {
@@ -21,6 +22,7 @@ pub trait LayerConfigBackend {
         peer_uns_fd: OwnedFd,
         worker_creds: WorkerPauseCreds,
         layers: &ValidatedRelativeLayers,
+        propagated_flags: PropagatedMountFlags,
     ) -> Result<OwnedFd, MountError>;
 }
 ```
@@ -39,11 +41,12 @@ Linux **6.13** added `FSCONFIG_SET_FD` support for `overlayfs` layer parameters 
 
 Even keeping the temporary `--priv-mp` attachment from `PrivMount612`:
 
-1. Keep steps 1–3 of `PrivMount612::configure_and_mount`:
+1. Keep steps 1–4 of `PrivMount612::configure_and_mount`:
    - `unshare(CLONE_NEWNS)` + `mount("/", MS_REC | MS_PRIVATE)`
-   - `move_mount(&idmap_tfd, "", CWD, &self.priv_mp, MOVE_MOUNT_F_EMPTY_PATH)` + `drop(idmap_tfd)`
-   - Irreversible drop into `U1` (`chdir("/")`, `PR_SET_DUMPABLE=0`, `setgroups(0, NULL)`, `setns(CLONE_NEWUSER)`, `PR_SET_KEEPCAPS=1`, `setresgid`/`setresuid`, `PR_SET_DUMPABLE=0`, `capset`, `PR_SET_KEEPCAPS=0`, second `unshare(CLONE_NEWNS)`).
-2. **After** dropping into `U1`, open `priv_mp_fd` (`O_PATH | O_DIRECTORY | O_CLOEXEC`) and open each layer relative to `priv_mp_fd` using `openat2` with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV` (confirm empirically whether Linux 6.13+ also permits `O_PATH` for `FSCONFIG_SET_FD`, or requires `O_RDONLY | O_DIRECTORY`).
+   - Open and verify `priv_mp` as `mp_fd`, then `move_mount(&idmap_tfd, "", &mp_fd, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)` + drop `idmap_tfd` and `mp_fd`
+   - `chdir(priv_mp)` + `pivot_root(".", ".")` + `umount2(".", MNT_DETACH)` + `chdir("/")`, which makes the idmapped tree the worker's `/`
+   - Irreversible drop into `U1` (`PR_SET_DUMPABLE=0`, `setgroups(0, NULL)`, `setns(CLONE_NEWUSER)`, `PR_SET_KEEPCAPS=1`, `setresgid`/`setresuid`, `capset`, `PR_SET_KEEPCAPS=0`, second `unshare(CLONE_NEWNS)`, with `PR_SET_DUMPABLE=0` repeated after each of `setns`, `setresgid` and `setresuid`).
+2. **After** dropping into `U1`, open `/` as `tree_fd` (`O_PATH | O_DIRECTORY | O_CLOEXEC`), which is now the root of the idmapped tree, and open each layer relative to `tree_fd` using `openat2` with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV` (confirm empirically whether Linux 6.13+ also permits `O_PATH` for `FSCONFIG_SET_FD`, or requires `O_RDONLY | O_DIRECTORY`).
 3. Pass each opened layer FD via `fsconfig_set_fd(&fsfd, "lowerdir+" | "upperdir" | "workdir", &layer_fd)` instead of `fsconfig_set_string`.
 4. **Why Stage A is guaranteed to work & valuable**:
    - Eliminates `kern_path()` `LOOKUP_FOLLOW` symlink-following inside `ovl_parse_param` completely (every layer is resolved with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`).
@@ -51,7 +54,7 @@ Even keeping the temporary `--priv-mp` attachment from `PrivMount612`:
 
 ### Stage B — Optional Retirement of `--priv-mp` & First `unshare(CLONE_NEWNS)` (Empirically Gated!)
 
-In theory, opening layer FDs directly from the detached `idmap_tfd` via `openat2(&idmap_tfd, &rel, ...)` *after* `setns(U1)` could remove `--priv-mp`, `move_mount(..., priv_mp)`, and the first `unshare(CLONE_NEWNS)` altogether.
+In theory, opening layer FDs directly from the detached `idmap_tfd` via `openat2(&idmap_tfd, &rel, ...)` *after* `setns(U1)` could remove `--priv-mp`, `move_mount(..., priv_mp)`, `pivot_root`, and the first `unshare(CLONE_NEWNS)` altogether.
 
 **Gate before implementing Stage B:** Do **not** assume Stage B works without running an empirical kernel probe on the target 6.13+ kernel! Specifically, verify two kernel invariants in `fs/overlayfs/super.c` (`ovl_fill_super` -> `clone_private_mount` / `check_mnt`):
 1. Does `ovl_fill_super()` inside `U1` accept `FSCONFIG_SET_FD` descriptors opened via `openat2(&idmap_tfd, ...)` when `idmap_tfd` is still **detached** (`mnt_ns == NULL`) and was created in `init_user_ns` before `setns(U1)`?
@@ -138,4 +141,4 @@ Because `client/whiteout.rs` normalizes lower layers into **native kernel `overl
    ```bash
    sudo rm -f /usr/local/bin/idmap-overlayd /usr/local/bin/idmap-overlay-client
    ```
-4. (Optional) Existing `user.idmap-overlay.wh-v1` xattrs on layer roots are benign `user.*` xattrs ignored by `overlayfs` and `containers/storage` and disappear naturally as old image layers are pruned.
+4. (Optional) Existing `user.idmap-overlay.wh-v1.<inode>` xattrs on the parent directories of layer roots (and `user.idmap-overlay.wh-v1` on layer roots last mounted by an older version) are benign `user.*` xattrs ignored by `overlayfs` and `containers/storage` and disappear naturally as old image layers are pruned.

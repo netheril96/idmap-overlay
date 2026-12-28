@@ -227,7 +227,7 @@ Two completely different writers create whiteouts in `<graphroot>/overlay/<layer
 | **Podman (`containers/storage`)** | When unpacking an OCI image tar (`podman pull`, `podman import`, `podman build`, `podman commit`) | **AUFS** (0-byte `.wh.<name>` / `.wh..wh..opq` regular files) — *only* because `mount_program` is set | **No** (kernel treats them as ordinary hidden files) |
 
 - **Why normalization is required**: In Podman 5.4.2 (`containers/storage/drivers/overlay/overlay.go`), whenever `mount_program != ""` is configured, `(*Driver).getWhiteoutFormat()` unconditionally switches to `AUFSWhiteoutFormat` (assuming the `mount_program` is `fuse-overlayfs` on an environment that cannot call `mknod`) and sets `"Native Overlay Diff": "false"`. As a result, `podman pull`, `podman import`, `podman build`, and `podman commit` extract deletions as 0-byte `.wh.<name>` (mode `0000` or `0644`) and `.wh..wh..opq` regular files into `<graphroot>/overlay/<layer>/diff/`. Because `idmap-overlay-client` mounts **native kernel `overlayfs`** rather than `fuse-overlayfs`, the kernel ignores `.wh.*` files and deleted lower-layer files would reappear unless converted.
-- **Why it only runs once per layer (not on later runs)**: Extracted image layers (`lowerdir`s) are immutable once unpacked. On the **first** mount of a new layer, `idmap-overlay-client` finishes the `.wh.*` -> `char 0,0` / `user.overlay.opaque="y"` translation that `containers/storage` skipped and stamps `user.idmap-overlay.wh-v1="1"` on `diff/`. Every subsequent container start checks that single xattr (~1 μs) and skips scanning entirely. Deletions made *inside* a running container are written directly by the Linux kernel in native format into `upperdir`, so they never produce `.wh.*` files and are cleaned up normally by `podman rm`.
+- **Why it only runs once per layer (not on later runs)**: Extracted image layers (`lowerdir`s) are immutable once unpacked. On the **first** mount of a new layer, `idmap-overlay-client` finishes the `.wh.*` -> `char 0,0` / `user.overlay.opaque="y"` translation that `containers/storage` skipped and stamps a marker xattr on the parent directory of `diff/`. Every subsequent container start checks that single xattr and skips scanning entirely. Deletions made *inside* a running container are written directly by the Linux kernel in native format into `upperdir`, so they never produce `.wh.*` files and are cleaned up normally by `podman rm`.
 - **When normalization becomes obsolete**: If a future Podman adds a `storage.conf` knob to keep `OverlayWhiteoutFormat` with `mount_program`, or a future Linux kernel lets rootless Podman use `MOUNT_ATTR_IDMAP` without `mount_program` (see [KERNEL_EVOLUTION.md](KERNEL_EVOLUTION.md)), `containers/storage` itself will unpack native `char 0,0` whiteouts again.
 
 ### Lazy One-Time Conversion Design
@@ -235,10 +235,10 @@ Two completely different writers create whiteouts in `<graphroot>/overlay/<layer
 Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteouts(lower_path)` on every `lowerdir` (never `upperdir` or `workdir`) on **both** the `Direct` and `Idmapped` paths inside `U1`:
 
 1. **Fast path (`O(1)`, lock-free)**:
-   - Opens canonicalized `lower_path` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
-   - Reads `fgetxattr(root_fd, "user.idmap-overlay.wh-v1")`. If value == `"1"`, returns `Ok(())` immediately (1 syscall, zero `flock`, zero directory walk).
+   - Canonicalizes `lower_path`, opens its parent directory (`parent_fd`), then opens the layer root relative to it (`root_fd`), both with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+   - Reads the marker xattr of this layer from `parent_fd` (see [Marker xattr](#marker-xattr)). If it is valid, returns `Ok(())` immediately (zero `flock`, zero directory walk).
 2. **Slow path (runs once per newly pulled/committed layer)**:
-   - Acquires an exclusive `flock(LOCK_EX)` on `root_fd` (RAII `FlockGuard`), then re-checks `user.idmap-overlay.wh-v1` (double-checked locking for concurrent container starts).
+   - Acquires an exclusive `flock(LOCK_EX)` on `root_fd` (RAII `FlockGuard`), then re-checks the marker (double-checked locking for concurrent container starts).
    - Performs an iterative DFS using `DirFrame { fd: OwnedFd, pending_subdirs: Vec<CString> }` and `rustix::fs::RawDir` (`getdents64`):
      - Holds at most **`O(tree depth)`** simultaneously open FDs (preventing `EMFILE` on wide trees such as `node_modules/` or `/usr/share/doc`).
      - Performs **zero `stat()` calls on normal files** (checks `d_type` + `.wh.` prefix; falls back to `statat(SYMLINK_NOFOLLOW)` only for `DT_UNKNOWN`).
@@ -248,8 +248,20 @@ Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteout
      - `.wh..wh..opq`: `fsetxattr(dir_fd, "user.overlay.opaque", b"y")` then `unlinkat`.
      - `.wh.<name>`: **crash-safe order** — `mknodat(dir_fd, <name>, S_IFCHR, 0, 0)` **first** (if `EEXIST`, verifies existing node is already `S_IFCHR && rdev == 0` for idempotent crash recovery, otherwise fails closed), then `unlinkat(".wh.<name>")`.
      - Restores modified directory `(atime, mtime)` via `futimens`.
-   - Fails closed immediately without stamping `user.idmap-overlay.wh-v1` on any conversion error.
-   - On completion, stamps `user.idmap-overlay.wh-v1="1"` on `root_fd` (tolerating `EROFS`/`EACCES`/`EPERM`/`EOPNOTSUPP` only when `converted_count == 0`, e.g., read-only additional image stores containing zero AUFS whiteouts).
+   - Fails closed immediately without stamping the marker on any conversion error.
+   - On completion, removes the legacy marker from `root_fd` (best effort), then stamps the marker on `parent_fd`.
+
+### Marker xattr
+
+The marker is on the parent directory (`<graphroot>/overlay/<layer>/` for Podman) because everything in `diff/`, including `user.*` xattrs on `diff/` itself, can come from an untrusted image. If the marker were there, an image could set it and keep its `.wh.*` files from being converted, so that files deleted by an upper layer would reappear.
+
+- **Name**: `user.idmap-overlay.wh-v1.<ino>`, where `<ino>` is the inode number of the layer root in lowercase hexadecimal. Several layer roots can therefore share a parent.
+- **Value**: `v2:b:<sec>.<nsec>` with the creation time of the layer root, or `v2:c:<sec>.<nsec>` with its `ctime` if `statx` does not report `STATX_BTIME`. A marker with any other value is ignored and overwritten after a new scan. This way, a marker left behind by a deleted layer does not apply to a new one that reuses its inode number.
+- **Order**: converting whiteouts, restoring times and removing the legacy marker can all change the `ctime` of the layer root, so the value to stamp is computed after them.
+- **Legacy marker**: older versions set `user.idmap-overlay.wh-v1="1"` on `diff/` itself. It is never trusted. After an upgrade, each layer is scanned once more, which also removes it.
+- **No marker**: if the layer root is `/`, its parent is not readable (`EACCES`/`EPERM`), or its parent is on another filesystem (`st_dev` differs), then every mount takes the slow path and nothing is stamped.
+- **Parent cannot store the marker**: `EROFS`, `EACCES`, `EPERM`, `EOPNOTSUPP`, `ENOSPC` and `EDQUOT` from stamping are ignored, even if whiteouts were converted. The layer is already normalized, and the next mount scans it again. Any other error, such as `EIO`, fails the mount.
+- **Residual risk**: with a `v2:c` value, a directory that is deleted and recreated with the same inode number, within the same coarse `ctime` tick (a few milliseconds) as the last change to the old one, would match the old marker. Podman does not do this, because each layer has its own parent directory, which is deleted along with it.
 
 ### Compatibility with `podman save` / `podman push` (`tar-split`) & Reversibility
 
@@ -265,7 +277,11 @@ Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteout
 
 - Strictly single-threaded in the parent process (safe for `fork()` without mutex lock poisoning).
 - Ignores `SIGPIPE`; captures `SIGCHLD`, `SIGTERM`, `SIGINT` via `signalfd(SFD_NONBLOCK | SFD_CLOEXEC)`.
-- Self-bound sockets (`--socket`) wrap `bind()` in an RAII `umask(0o777)` guard, call `listen()`, and only then widen permissions via `chmod(socket_mode)` — eliminating any bind-to-chmod or pre-listen permission race.
+- Self-bound sockets (`--socket`) are protected against other users replacing the socket file:
+  - The canonical parent directory must pass `validate_safe_dir_chain` with `UnmappedAncestorsOnly`: owned by the daemon's effective UID, not writable by group or others (even if sticky), and below ancestors that other users cannot tamper with. `--socket /tmp/x.sock` is therefore refused. The parent directory FD stays open, and the socket file is later accessed relative to it.
+  - `bind()` runs under an RAII `umask(0o777)` guard. The new entry is then opened with `O_PATH | O_NOFOLLOW` and must be a socket with mode `0`, owned by the effective UID, on the same `st_dev` as the parent.
+  - Permissions are widened to `--socket-mode` only after `listen()`, via `chmod("/proc/self/fd/<fd>")` on that verified `O_PATH` FD. This leaves no bind-to-chmod or pre-listen permission race.
+  - Cleanup, on shutdown or if `listen()` or `chmod()` fails, calls `unlinkat` only if the entry is still a socket with the same `(st_dev, st_ino)`.
 - **Backpressure without busy-spinning**: omits `listen_fd` from `poll()` while `active_workers.len() >= max_workers` (default `16`, limit `1..=256`), letting the kernel `SOCK_SEQPACKET` listen backlog queue callers cleanly.
 - Accepts `cfd` with `SOCK_CLOEXEC` (explicitly without `SOCK_NONBLOCK` so `SO_RCVTIMEO`/`SO_SNDTIMEO` work in the worker).
 - **`CLOCK_MONOTONIC` watchdog**: computes `poll()` timeout from the earliest active worker's `Instant` deadline (`--worker-timeout-ms`, default `10_000 ms`). On expiry, sends `SIGKILL` and keeps tracking the PID until `waitpid(WNOHANG)` reaps it (preventing zombies and PID-reuse kill races).
