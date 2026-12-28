@@ -27,6 +27,7 @@ use rustix::fs::{
 };
 use rustix::io::{self, Errno};
 use rustix::path::Arg;
+use rustix::process::{Resource, getrlimit};
 
 use crate::client::ClientError;
 
@@ -47,6 +48,9 @@ const MAX_DIRENT_BUF_CAP: usize = 1024 * 1024;
 /// How long to wait for another process to finish normalizing the same layer.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Upper bound on how deeply nested the directories of a layer may be.
+const MAX_DFS_DEPTH: u64 = 512;
 
 /// RAII exclusive `flock(2)` guard on a directory FD.
 struct FlockGuard<'a> {
@@ -244,6 +248,12 @@ fn open_subdir(parent_fd: BorrowedFd<'_>, name: &CString) -> Result<OwnedFd, Cli
     })
 }
 
+/// Returns how deep the walk may descend below the layer root. It keeps one descriptor open per
+/// level, so this leaves half of `soft_nofile` (`None` if unlimited) for other descriptors.
+fn compute_max_dfs_depth(soft_nofile: Option<u64>) -> usize {
+    soft_nofile.map_or(MAX_DFS_DEPTH, |n| (n / 2).min(MAX_DFS_DEPTH)) as usize
+}
+
 /// Normalizes AUFS `.wh.*` whiteouts inside a single `lowerdir` to native kernel `overlayfs`
 /// `char 0,0` whiteouts and `user.overlay.opaque="y"` xattrs.
 ///
@@ -258,10 +268,21 @@ fn open_subdir(parent_fd: BorrowedFd<'_>, name: &CString) -> Result<OwnedFd, Cli
 /// symlinks, performs crash-safe conversions (`mknodat` before `unlinkat`), restores modified
 /// directory `(atime, mtime)`, removes [`LEGACY_WHITEOUT_MARKER_XATTR`] from the layer root, and
 /// stamps the marker on the parent directory. Fails closed without stamping the marker on any
-/// conversion error, and fails if another process holds the lock for more than 5 seconds. If the
-/// parent directory cannot hold a marker, the layer is still normalized, but every mount takes the
-/// slow path.
+/// conversion error, or if directories are nested more than 512 levels deep (fewer if
+/// `RLIMIT_NOFILE` is below 1024). Also fails if another process holds the lock for more than 5
+/// seconds. If the parent directory cannot hold a marker, the layer is still normalized, but every
+/// mount takes the slow path.
 pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
+    let max_depth = compute_max_dfs_depth(getrlimit(Resource::Nofile).current);
+    normalize_lower_whiteouts_with_max_depth(lower_path, max_depth)
+}
+
+/// Implements [`normalize_lower_whiteouts`], failing if a directory is more than `max_depth` levels
+/// below the layer root.
+fn normalize_lower_whiteouts_with_max_depth(
+    lower_path: &Path,
+    max_depth: usize,
+) -> Result<(), ClientError> {
     let canon = fs::canonicalize(lower_path).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to canonicalize lowerdir '{}' for whiteout normalization: {e}",
@@ -312,18 +333,26 @@ pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
 
     let mut stack: Vec<DirFrame> = Vec::new();
     loop {
-        let child_fd = if let Some(top) = stack.last_mut() {
-            if let Some(name) = top.pending_subdirs.pop() {
-                open_subdir(top.fd.as_fd(), &name)?
-            } else {
-                stack.pop();
-                continue;
-            }
-        } else if let Some(name) = root_pending.pop() {
-            open_subdir(root_fd.as_fd(), &name)?
-        } else {
-            break;
+        // `stack` has one frame per level between the layer root and the next child.
+        let child_depth = stack.len() + 1;
+        let (parent_fd, pending_subdirs) = match stack.last_mut() {
+            Some(top) => (top.fd.as_fd(), &mut top.pending_subdirs),
+            None => (root_fd.as_fd(), &mut root_pending),
         };
+        let Some(name) = pending_subdirs.pop() else {
+            if stack.pop().is_none() {
+                break;
+            }
+            continue;
+        };
+        if child_depth > max_depth {
+            return Err(ClientError::Runtime(format!(
+                "whiteout normalization of lowerdir '{}' failed: directories are nested deeper \
+                 than the limit of {max_depth}",
+                canon.display()
+            )));
+        }
+        let child_fd = open_subdir(parent_fd, &name)?;
 
         let child_pending = process_dir(child_fd.as_fd(), &mut dirent_buf)?;
         if !child_pending.is_empty() {
@@ -929,6 +958,65 @@ mod tests {
             assert_eq!(st.st_rdev, 0);
         }
         assert_marked(&layer);
+    }
+
+    #[test]
+    fn max_dfs_depth_is_half_of_the_descriptor_limit_up_to_512() {
+        for (soft_nofile, want) in [
+            (None, 512),
+            (Some(u64::MAX), 512),
+            (Some(2048), 512),
+            (Some(1026), 512),
+            (Some(1024), 512),
+            (Some(1023), 511),
+            (Some(100), 50),
+            (Some(3), 1),
+            (Some(2), 1),
+            (Some(1), 0),
+            (Some(0), 0),
+        ] {
+            assert_eq!(compute_max_dfs_depth(soft_nofile), want, "{soft_nofile:?}");
+        }
+    }
+
+    #[test]
+    fn directories_at_max_depth_are_normalized() {
+        // The second branch checks that depth does not accumulate across siblings.
+        for (max_depth, dirs) in [(0, &[""][..]), (1, &["a", "b"]), (2, &["a/b", "c/d"])] {
+            let tmp = TempDir::new().unwrap();
+            let layer = tmp.path().join("layer");
+            for dir in dirs {
+                fs::create_dir_all(layer.join(dir)).unwrap();
+                File::create(layer.join(dir).join(".wh.gone")).unwrap();
+            }
+
+            normalize_lower_whiteouts_with_max_depth(&layer, max_depth).unwrap();
+
+            for dir in dirs {
+                assert!(!layer.join(dir).join(".wh.gone").exists());
+                assert_char00(&layer.join(dir).join("gone"));
+            }
+            assert_marked(&layer);
+        }
+    }
+
+    #[test]
+    fn directory_below_max_depth_fails_closed_without_stamping() {
+        for (max_depth, dir) in [(0, "a"), (1, "a/b"), (2, "a/b/c")] {
+            let tmp = TempDir::new().unwrap();
+            let layer = tmp.path().join("layer");
+            fs::create_dir_all(layer.join(dir)).unwrap();
+            File::create(layer.join(dir).join(".wh.gone")).unwrap();
+
+            let err = normalize_lower_whiteouts_with_max_depth(&layer, max_depth).unwrap_err();
+
+            assert_eq!(err.exit_code(), 1);
+            let msg = err.to_string();
+            let want = format!("nested deeper than the limit of {max_depth}");
+            assert!(msg.contains(&want), "{msg}");
+            assert!(layer.join(dir).join(".wh.gone").exists());
+            assert_eq!(read_parent_marker(&layer), None);
+        }
     }
 
     #[test]
