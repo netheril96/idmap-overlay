@@ -2,7 +2,7 @@
 //!
 //! Built `rustix`-first (`rustix::thread`, `rustix::process`, `rustix::pipe`), with thin
 //! `rustix`-convention `libc` shims only for `fork`, `_exit`, `close_range`, `getpwuid_r`,
-//! `sysconf`, and the pidfd and mount-namespace `ioctl`s.
+//! `sysconf`, `getauxval`, and the pidfd and mount-namespace `ioctl`s.
 
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
@@ -536,6 +536,18 @@ fn parse_page_size(raw: libc::c_long) -> io::Result<usize> {
         .ok_or(Errno::IO)
 }
 
+/// Returns whether the kernel started this process in secure-execution mode (`AT_SECURE`), for
+/// example because the executable is set-user-ID or has file capabilities.
+///
+/// The environment of such a process may be controlled by a less privileged caller.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn is_at_secure() -> bool {
+    // SAFETY: `getauxval` takes no pointers and has no preconditions. It returns 0 for a missing
+    // entry, but Linux always provides `AT_SECURE`.
+    unsafe { libc::getauxval(libc::AT_SECURE) != 0 }
+}
+
 /// Thread-safe lookup of a login username for `uid` via `getpwuid_r(3)` with an automatically
 /// growing buffer on `ERANGE`.
 ///
@@ -849,6 +861,23 @@ Cpus_allowed_list:\t0-7
         for raw in [libc::c_long::MIN, -4096, -1, 0, 3, 4095, 4097] {
             assert_eq!(parse_page_size(raw), Err(Errno::IO), "raw {raw}");
         }
+    }
+
+    #[test]
+    fn is_at_secure_is_false_in_a_normal_process() {
+        assert!(!is_at_secure());
+
+        // The kernel provided an explicit 0, rather than `getauxval` finding no entry.
+        const WORD: usize = size_of::<libc::c_ulong>();
+        let auxv = std::fs::read("/proc/self/auxv").unwrap();
+        let words: Vec<_> = auxv
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .map(|word| libc::c_ulong::from_ne_bytes(*word))
+            .collect();
+        let at_secure = words.as_chunks::<2>().0.iter().find(|entry| entry[0] == 23);
+        assert_eq!(at_secure, Some(&[23, 0]));
     }
 
     #[test]
