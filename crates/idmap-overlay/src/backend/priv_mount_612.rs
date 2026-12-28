@@ -2,22 +2,24 @@
 //!
 //! Linux 6.12 `overlayfs` does not yet support `FSCONFIG_SET_FD` on `lowerdir+` / `upperdir` /
 //! `workdir` (added in Linux 6.13). This backend attaches the detached `MOUNT_ATTR_IDMAP` tree
-//! onto a private mountpoint (`priv_mp`) inside an ephemeral private mount namespace, drops
-//! irreversibly into the peer's pause user namespace (`U1`) under `worker_creds` with
-//! `PR_SET_KEEPCAPS` + `capset` + `PR_SET_KEEPCAPS(0)`, creates a second `U1`-owned mount
-//! namespace, and configures `overlayfs` via `FSCONFIG_SET_STRING` + `userxattr` + `fsmount`.
+//! onto a private mountpoint (`priv_mp`) inside an ephemeral private mount namespace, makes that
+//! tree its root via `pivot_root` and detaches the host root, drops irreversibly into the peer's
+//! pause user namespace (`U1`) under `worker_creds` with `PR_SET_KEEPCAPS` + `capset` +
+//! `PR_SET_KEEPCAPS(0)`, creates a second `U1`-owned mount namespace, and configures `overlayfs`
+//! via `FSCONFIG_SET_STRING` (with layer paths anchored at the new `/`) + `userxattr` + `fsmount`.
 
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-use idmap_overlay_core::path_policy::ValidatedRelativeLayers;
+use idmap_overlay_core::path_policy::{RelPath, ValidatedRelativeLayers};
 use rustix::fs::CWD;
 use rustix::io::Errno;
 
 use crate::backend::{LayerConfigBackend, MountError, WorkerPauseCreds};
 use crate::sys::mount::{
-    FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, fsconfig_create, fsconfig_set_flag,
-    fsconfig_set_string, fsmount, fsopen, make_mount_tree_private, move_mount, read_fs_context_log,
+    FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, UnmountFlags, fsconfig_create,
+    fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, make_mount_tree_private, move_mount,
+    read_fs_context_log, unmount,
 };
 use crate::sys::ns;
 
@@ -31,8 +33,8 @@ pub struct PrivMount612 {
 impl PrivMount612 {
     /// Creates a `PrivMount612` backend anchored at `priv_mp`.
     ///
-    /// Rejects non-absolute paths at construction so `priv_mp` remains unambiguous before and
-    /// after `chdir("/")`.
+    /// Rejects non-absolute paths at construction so resolving `priv_mp` never depends on the
+    /// worker's current directory.
     pub fn new(priv_mp: PathBuf) -> Result<Self, MountError> {
         if !priv_mp.is_absolute() {
             return Err(MountError::with_detail(
@@ -48,6 +50,35 @@ impl PrivMount612 {
     #[must_use]
     pub fn priv_mp(&self) -> &Path {
         &self.priv_mp
+    }
+}
+
+/// Absolute layer paths passed to `fsconfig`, resolved after `pivot_root` into the backing tree.
+#[derive(Debug, PartialEq, Eq)]
+struct LayerConfigPaths {
+    lowers: Vec<PathBuf>,
+    writable: Option<WritableConfigPaths>,
+}
+
+/// The `upperdir` and `workdir` paths of a read-write overlay.
+#[derive(Debug, PartialEq, Eq)]
+struct WritableConfigPaths {
+    upper: PathBuf,
+    work: PathBuf,
+}
+
+/// Anchors every layer path at `/`, which is the backing tree root after `pivot_root`.
+fn resolve_layer_config_paths(layers: &ValidatedRelativeLayers) -> LayerConfigPaths {
+    let at_root = |rel: &RelPath| rel.join_under(Path::new("/"));
+    LayerConfigPaths {
+        lowers: layers.lowers().iter().map(at_root).collect(),
+        writable: match layers {
+            ValidatedRelativeLayers::ReadOnly { .. } => None,
+            ValidatedRelativeLayers::ReadWrite { upper, work, .. } => Some(WritableConfigPaths {
+                upper: at_root(upper),
+                work: at_root(work),
+            }),
+        },
     }
 }
 
@@ -74,8 +105,18 @@ impl LayerConfigBackend for PrivMount612 {
         .map_err(|e| MountError::new("move_mount(idmap_tfd -> priv_mp)", e))?;
         drop(idmap_tfd);
 
-        // 3. Irreversible privilege drop into the peer's pause user namespace (`U1`).
+        // 3. Make the idmapped tree our root and detach the host root, so layer paths cannot
+        // resolve outside it. This must precede `setns`: once we enter `U1` and unshare again, the
+        // inherited mounts are `MNT_LOCKED` and `pivot_root` rejects them.
+        ns::chdir(&self.priv_mp).map_err(|e| MountError::new("chdir(priv_mp)", e))?;
+        // `pivot_root(".", ".")` stacks the old root on top of the new one, so `umount2(".")`
+        // resolves to the old root and detaches it.
+        ns::pivot_root(".", ".").map_err(|e| MountError::new("pivot_root(priv_mp)", e))?;
+        unmount(".", UnmountFlags::DETACH)
+            .map_err(|e| MountError::new("umount2(old root, MNT_DETACH)", e))?;
         ns::chdir_root().map_err(|e| MountError::new("chdir(/)", e))?;
+
+        // 4. Irreversible privilege drop into the peer's pause user namespace (`U1`).
         ns::set_dumpable(false)
             .map_err(|e| MountError::new("prctl(PR_SET_DUMPABLE, 0) pre-setns", e))?;
         ns::setgroups_empty().map_err(|e| MountError::new("setgroups(0, NULL)", e))?;
@@ -98,7 +139,7 @@ impl LayerConfigBackend for PrivMount612 {
             .map_err(|e| MountError::new("prctl(PR_SET_KEEPCAPS, 0)", e))?;
         ns::unshare_mount_ns().map_err(|e| MountError::new("unshare(CLONE_NEWNS in U1)", e))?;
 
-        // 4. Configure and instantiate the overlayfs superblock inside U1.
+        // 5. Configure and instantiate the overlayfs superblock inside U1.
         let fsfd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
             .map_err(|e| MountError::new("fsopen(overlay)", e))?;
 
@@ -106,28 +147,21 @@ impl LayerConfigBackend for PrivMount612 {
             MountError::with_detail(step, errno, read_fs_context_log(&fsfd))
         };
 
-        for rel in layers.lowers() {
-            let full = rel.join_under(&self.priv_mp);
-            fsconfig_set_string(&fsfd, "lowerdir+", &full)
+        let paths = resolve_layer_config_paths(layers);
+        for lower in &paths.lowers {
+            fsconfig_set_string(&fsfd, "lowerdir+", lower)
                 .map_err(|e| with_fs_log("fsconfig(lowerdir+)", e))?;
+        }
+        if let Some(WritableConfigPaths { upper, work }) = &paths.writable {
+            fsconfig_set_string(&fsfd, "upperdir", upper)
+                .map_err(|e| with_fs_log("fsconfig(upperdir)", e))?;
+            fsconfig_set_string(&fsfd, "workdir", work)
+                .map_err(|e| with_fs_log("fsconfig(workdir)", e))?;
         }
 
         let is_read_only = match layers {
             ValidatedRelativeLayers::ReadOnly { .. } => true,
-            ValidatedRelativeLayers::ReadWrite {
-                upper,
-                work,
-                volatile,
-                ..
-            } => {
-                let upper_full = upper.join_under(&self.priv_mp);
-                fsconfig_set_string(&fsfd, "upperdir", &upper_full)
-                    .map_err(|e| with_fs_log("fsconfig(upperdir)", e))?;
-
-                let work_full = work.join_under(&self.priv_mp);
-                fsconfig_set_string(&fsfd, "workdir", &work_full)
-                    .map_err(|e| with_fs_log("fsconfig(workdir)", e))?;
-
+            ValidatedRelativeLayers::ReadWrite { volatile, .. } => {
                 if *volatile {
                     fsconfig_set_flag(&fsfd, "volatile")
                         .map_err(|e| with_fs_log("fsconfig(volatile)", e))?;
@@ -154,7 +188,13 @@ impl LayerConfigBackend for PrivMount612 {
 
 #[cfg(test)]
 mod tests {
+    use idmap_overlay_core::options::NonEmptyVec;
+
     use super::*;
+
+    fn rel(s: &str) -> RelPath {
+        RelPath::parse(s).unwrap()
+    }
 
     #[test]
     fn priv_mount_612_accepts_absolute_and_rejects_relative_priv_mp() {
@@ -166,5 +206,45 @@ mod tests {
             assert_eq!(err.errno(), Errno::INVAL);
             assert_eq!(err.step(), "PrivMount612::new");
         }
+    }
+
+    #[test]
+    fn resolve_layer_config_paths_anchors_read_only_lowers_at_root_in_order() {
+        let cases: [(Vec<RelPath>, &[&str]); 2] = [
+            (vec![RelPath::dot()], &["/"]),
+            (vec![rel("l2/diff"), rel("l1")], &["/l2/diff", "/l1"]),
+        ];
+        for (lowers, want) in cases {
+            let layers = ValidatedRelativeLayers::ReadOnly {
+                lowers: NonEmptyVec::new(lowers).unwrap(),
+            };
+            assert_eq!(
+                resolve_layer_config_paths(&layers),
+                LayerConfigPaths {
+                    lowers: want.iter().map(PathBuf::from).collect(),
+                    writable: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_layer_config_paths_anchors_read_write_upper_and_work_at_root() {
+        let layers = ValidatedRelativeLayers::ReadWrite {
+            lowers: NonEmptyVec::new(vec![RelPath::dot(), rel("l1/diff")]).unwrap(),
+            upper: rel("ctr/diff"),
+            work: rel("ctr/work"),
+            volatile: false,
+        };
+        assert_eq!(
+            resolve_layer_config_paths(&layers),
+            LayerConfigPaths {
+                lowers: vec![PathBuf::from("/"), PathBuf::from("/l1/diff")],
+                writable: Some(WritableConfigPaths {
+                    upper: PathBuf::from("/ctr/diff"),
+                    work: PathBuf::from("/ctr/work"),
+                }),
+            }
+        );
     }
 }
