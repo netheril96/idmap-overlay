@@ -1,16 +1,17 @@
 //! Linux namespace, credential, capability, and single-threaded process-lifecycle wrappers.
 //!
 //! Built `rustix`-first (`rustix::thread`, `rustix::process`, `rustix::pipe`), with thin
-//! `rustix`-convention `libc` shims only for `fork`, `_exit`, `close_range`, and `getpwuid_r`.
+//! `rustix`-convention `libc` shims only for `fork`, `_exit`, `close_range`, `getpwuid_r`, and the
+//! pidfd and mount-namespace `ioctl`s.
 
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr;
 
 use idmap_overlay_core::ids::{GidAxis, HostUid, IdDomain, UidAxis};
 use rustix::fs::{CWD, Mode, OFlags, openat};
-use rustix::io::{self, Errno};
+use rustix::io::{self, Errno, FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{
     DumpableBehavior, getpid, getppid, set_dumpable_behavior, set_parent_process_death_signal,
@@ -352,6 +353,64 @@ pub fn setns_user(userns_fd: impl AsFd) -> io::Result<()> {
     move_into_link_name_space(userns_fd.as_fd(), Some(LinkNameSpaceType::User))
 }
 
+/// Opens the user namespace of the process referenced by `pidfd` (`PIDFD_GET_USER_NAMESPACE`),
+/// guaranteeing `FD_CLOEXEC`.
+pub fn pidfd_get_user_ns(pidfd: impl AsFd) -> io::Result<OwnedFd> {
+    pidfd_get_ns(pidfd.as_fd(), libc::PIDFD_GET_USER_NAMESPACE)
+}
+
+/// Opens the mount namespace of the process referenced by `pidfd` (`PIDFD_GET_MNT_NAMESPACE`),
+/// guaranteeing `FD_CLOEXEC`.
+pub fn pidfd_get_mnt_ns(pidfd: impl AsFd) -> io::Result<OwnedFd> {
+    pidfd_get_ns(pidfd.as_fd(), libc::PIDFD_GET_MNT_NAMESPACE)
+}
+
+/// Issues a `PIDFD_GET_*_NAMESPACE` `request` on `pidfd` and returns the new namespace FD.
+///
+/// `request` must be one of those requests: they take no argument and return an owned FD.
+#[allow(unsafe_code)]
+fn pidfd_get_ns(pidfd: BorrowedFd<'_>, request: libc::Ioctl) -> io::Result<OwnedFd> {
+    // SAFETY: `pidfd` is a live borrowed descriptor and `request` accesses no user memory. The null
+    // argument is passed because the C `ioctl` wrapper always reads a third argument.
+    let raw = unsafe { libc::ioctl(pidfd.as_raw_fd(), request, ptr::null_mut::<libc::c_void>()) };
+    if raw < 0 {
+        return Err(super::last_os_errno());
+    }
+
+    // SAFETY: The request succeeded and returned a freshly allocated FD owned exclusively by this
+    // process.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    // Linux sets O_CLOEXEC on namespace FDs it opens, but enforce FD_CLOEXEC defensively.
+    let flags = fcntl_getfd(&fd)?;
+    if !flags.contains(FdFlags::CLOEXEC) {
+        fcntl_setfd(&fd, flags | FdFlags::CLOEXEC)?;
+    }
+    Ok(fd)
+}
+
+/// Returns the kernel's unique ID of the mount namespace `mntns_fd` (`NS_GET_MNTNS_ID`).
+///
+/// Unlike the namespace file's inode number, the kernel never reuses this ID until reboot.
+#[allow(unsafe_code)]
+pub fn get_mntns_id(mntns_fd: impl AsFd) -> io::Result<u64> {
+    let mut id: u64 = 0;
+    // SAFETY: `mntns_fd` is a live borrowed descriptor, and `NS_GET_MNTNS_ID` writes one `u64` to
+    // its argument, which points to valid writable storage of that size.
+    let rc = unsafe {
+        libc::ioctl(
+            mntns_fd.as_fd().as_raw_fd(),
+            libc::NS_GET_MNTNS_ID,
+            (&raw mut id).cast::<libc::c_void>(),
+        )
+    };
+    if rc < 0 {
+        Err(super::last_os_errno())
+    } else {
+        Ok(id)
+    }
+}
+
 /// Unshares the mount namespace (`unshare(CLONE_NEWNS)`).
 ///
 /// # Preconditions
@@ -494,9 +553,71 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    use rustix::fs::fstat;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use rustix::process::getuid;
 
+    use super::super::sock::peer_pidfd;
     use super::*;
+
+    fn open_self_ns(name: &str) -> OwnedFd {
+        openat(
+            CWD,
+            format!("/proc/self/ns/{name}"),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    /// Returns a pidfd for this process: it is its own peer on a socket pair.
+    fn self_pidfd() -> OwnedFd {
+        let (sock, _peer) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        peer_pidfd(&sock).unwrap()
+    }
+
+    fn file_identity(fd: &OwnedFd) -> (u64, u64) {
+        let stat = fstat(fd).unwrap();
+        (stat.st_dev, stat.st_ino)
+    }
+
+    #[test]
+    fn pidfd_get_ns_helpers_open_the_target_process_namespaces() {
+        let pidfd = self_pidfd();
+        let user_ns = pidfd_get_user_ns(&pidfd).unwrap();
+        let mnt_ns = pidfd_get_mnt_ns(&pidfd).unwrap();
+
+        let proc_mnt_ns = open_self_ns("mnt");
+        assert_eq!(
+            file_identity(&user_ns),
+            file_identity(&open_self_ns("user"))
+        );
+        assert_eq!(file_identity(&mnt_ns), file_identity(&proc_mnt_ns));
+        for fd in [&user_ns, &mnt_ns] {
+            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+        }
+
+        let id = get_mntns_id(&mnt_ns).unwrap();
+        assert!(id > 0);
+        assert_eq!(get_mntns_id(&proc_mnt_ns), Ok(id));
+    }
+
+    #[test]
+    fn namespace_ioctls_reject_fds_of_the_wrong_kind() {
+        let (pipe_read, _pipe_write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        assert_eq!(pidfd_get_user_ns(&pipe_read).unwrap_err(), Errno::NOTTY);
+        assert_eq!(pidfd_get_mnt_ns(&pipe_read).unwrap_err(), Errno::NOTTY);
+        assert_eq!(get_mntns_id(&pipe_read), Err(Errno::NOTTY));
+
+        // A namespace FD, but not of a mount namespace.
+        assert_eq!(get_mntns_id(open_self_ns("user")), Err(Errno::INVAL));
+    }
 
     #[test]
     fn parse_proc_thread_count_reads_kernel_output() {
