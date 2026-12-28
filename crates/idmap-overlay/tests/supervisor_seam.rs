@@ -19,8 +19,9 @@ use std::time::Duration;
 use idmap_overlay::daemon::supervisor::{
     ListenerSocket, SupervisorOptions, SupervisorStats, bind_seqpacket_listener, run_supervisor,
 };
-use idmap_overlay::sys::ns::fork_process;
+use idmap_overlay::sys::ns::{fork_process, lookup_username_by_uid_isolated};
 use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, send_with_fds, set_socket_timeouts};
+use idmap_overlay_core::ids::{HostGid, HostUid};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{self, Errno};
 use rustix::net::{
@@ -28,9 +29,10 @@ use rustix::net::{
 };
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{
-    Pid, Resource, Rlimit, Signal, WaitOptions, WaitStatus, getpid, getrlimit, getuid,
+    Pid, Resource, Rlimit, Signal, WaitOptions, WaitStatus, getgid, getpid, getrlimit, getuid,
     kill_process, setrlimit, waitpid,
 };
+use rustix::thread::{CapabilitySet, capabilities};
 use tempfile::TempDir;
 
 fn read_exact(fd: impl AsFd, buf: &mut [u8]) {
@@ -196,6 +198,27 @@ fn test_fork_process_failure_drops_closure_and_keeps_fork_errno() {
     }
     assert_eq!(result, Err(Errno::AGAIN));
     assert!(!marker.exists(), "failed fork must drop the closure");
+}
+
+fn test_isolated_username_lookup_requires_privileges_and_reaps_child() {
+    let effective = capabilities(None).unwrap().effective;
+    if effective.contains(CapabilitySet::SETGID) {
+        eprintln!("supervisor_seam: skipping unprivileged username lookup test (has CAP_SETGID)");
+        return;
+    }
+    let uid = HostUid(getuid().as_raw());
+    let gid = HostGid(getgid().as_raw());
+    // The child cannot clear its supplementary groups, and must report that instead of running the
+    // lookup with them.
+    assert_eq!(
+        lookup_username_by_uid_isolated(uid, uid, gid),
+        Err(Errno::PERM)
+    );
+    assert_eq!(
+        waitpid(None, WaitOptions::NOHANG).unwrap_err(),
+        Errno::CHILD,
+        "the helper child must already be reaped"
+    );
 }
 
 fn test_backpressure_max_workers_saturation() {
@@ -634,11 +657,12 @@ fn test_daemon_binary_cli_fail_fast() {
 fn main() {
     test_fork_process_confines_child_to_closure();
     test_fork_process_failure_drops_closure_and_keeps_fork_errno();
+    test_isolated_username_lookup_requires_privileges_and_reaps_child();
     test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore();
     test_backpressure_max_workers_saturation();
     test_sigchld_coalescing_and_zero_zombies();
     test_stalled_worker_sigkill_watchdog();
     test_graceful_shutdown_sigterm_and_panic_isolation();
     test_daemon_binary_cli_fail_fast();
-    println!("supervisor_seam: all 8 single-threaded supervisor/daemon tests passed");
+    println!("supervisor_seam: all 9 single-threaded supervisor/daemon tests passed");
 }
