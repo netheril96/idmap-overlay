@@ -13,7 +13,7 @@ use idmap_overlay_core::ids::{HostGid, HostUid, INVALID_ID};
 use rustix::cmsg_space;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{self, Errno, FdFlags, fcntl_getfd, fcntl_setfd};
-use rustix::net::sockopt::{Timeout, set_socket_timeout, socket_peercred};
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -197,17 +197,51 @@ fn recv_with_fds_in_cmsg(
 }
 
 /// Reads kernel-authenticated peer credentials via `getsockopt(SO_PEERCRED)`.
+///
+/// Returns `Errno::INVAL` if the kernel reports no usable peer identity: an unconnected socket, or
+/// a peer whose PID is not visible in the caller's PID namespace (`pid == 0`).
+#[allow(unsafe_code)]
 pub fn peer_cred(sock: impl AsFd) -> io::Result<PeerCred> {
-    let ucred = socket_peercred(sock)?;
-    let raw_uid = ucred.uid.as_raw();
-    let raw_gid = ucred.gid.as_raw();
-    if raw_uid == INVALID_ID || raw_gid == INVALID_ID {
+    // Not `rustix::net::sockopt::socket_peercred`: it materializes the kernel's `pid` directly as
+    // a `NonZeroI32`-backed `Pid`, which is undefined behavior when `pid == 0`.
+    let mut ucred = MaybeUninit::<libc::ucred>::uninit();
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+
+    // SAFETY: `sock` stays open for the duration of the call, `ucred` is valid writable storage of
+    // `len` bytes, and `len` is a valid in/out `socklen_t`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            ucred.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(super::last_os_errno());
+    }
+    if len as usize != size_of::<libc::ucred>() {
+        return Err(Errno::IO);
+    }
+
+    // SAFETY: `getsockopt` succeeded and wrote all `size_of::<libc::ucred>()` bytes of `ucred`,
+    // whose integer fields are valid for any bit pattern.
+    parse_peer_ucred(unsafe { ucred.assume_init() })
+}
+
+/// Validates a raw kernel `ucred`, rejecting `pid <= 0` and the `(uid_t)-1` / `(gid_t)-1` sentinels
+/// with `Errno::INVAL`.
+fn parse_peer_ucred(ucred: libc::ucred) -> io::Result<PeerCred> {
+    // Check the sign first: `Pid::from_raw` accepts negative values in release builds and panics
+    // on them in debug builds.
+    if ucred.pid <= 0 || ucred.uid == INVALID_ID || ucred.gid == INVALID_ID {
         return Err(Errno::INVAL);
     }
     Ok(PeerCred {
-        uid: HostUid(raw_uid),
-        gid: HostGid(raw_gid),
-        pid: ucred.pid,
+        uid: HostUid(ucred.uid),
+        gid: HostGid(ucred.gid),
+        pid: Pid::from_raw(ucred.pid).ok_or(Errno::INVAL)?,
     })
 }
 
@@ -493,7 +527,7 @@ mod tests {
         socket_with, socketpair,
     };
     use rustix::pipe::{PipeFlags, pipe_with};
-    use rustix::process::{getgid, getuid};
+    use rustix::process::{getegid, geteuid, getgid, getpid, getuid};
     use tempfile::TempDir;
 
     use super::*;
@@ -685,6 +719,65 @@ mod tests {
 
         // Drop restores the thread's previous signal mask cleanly.
         drop(sfd);
+    }
+
+    #[test]
+    fn peer_cred_rejects_unconnected_and_non_socket_fds() {
+        let unconnected = socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        assert_eq!(peer_cred(&unconnected), Err(Errno::INVAL));
+
+        let (pipe_read, _pipe_write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        assert_eq!(peer_cred(&pipe_read), Err(Errno::NOTSOCK));
+    }
+
+    #[test]
+    fn peer_cred_on_socketpair_reports_own_effective_identity() {
+        let (a, _b) = make_seqpacket_pair();
+        assert_eq!(
+            peer_cred(&a),
+            Ok(PeerCred {
+                uid: HostUid(geteuid().as_raw()),
+                gid: HostGid(getegid().as_raw()),
+                pid: getpid(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_peer_ucred_accepts_boundary_ids() {
+        for (pid, uid, gid) in [
+            (1, 0, 0),
+            (2, 1000, 1001),
+            (i32::MAX, u32::MAX - 1, u32::MAX - 1),
+        ] {
+            let cred = parse_peer_ucred(libc::ucred { pid, uid, gid }).unwrap();
+            assert_eq!(cred.pid.as_raw_nonzero().get(), pid);
+            assert_eq!(cred.uid, HostUid(uid));
+            assert_eq!(cred.gid, HostGid(gid));
+        }
+    }
+
+    #[test]
+    fn parse_peer_ucred_rejects_non_positive_pid_and_sentinel_ids() {
+        for (pid, uid, gid) in [
+            (0, 1000, 1000),
+            (-1, 1000, 1000),
+            (i32::MIN, 1000, 1000),
+            (1, u32::MAX, 1000),
+            (1, 1000, u32::MAX),
+        ] {
+            assert_eq!(
+                parse_peer_ucred(libc::ucred { pid, uid, gid }),
+                Err(Errno::INVAL),
+                "pid={pid} uid={uid} gid={gid}"
+            );
+        }
     }
 
     #[test]
