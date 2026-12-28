@@ -13,10 +13,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use idmap_overlay_core::path_policy::parse_clean_abs_components;
 use idmap_overlay_core::suid_dumpable::{SuidDumpableError, validate_suid_dumpable};
 use rustix::fs::{FileType, fstat};
+use rustix::io::Errno;
+use rustix::process::geteuid;
 
-use crate::sys::openat2::open_dir_opath;
+use crate::sys::openat2::{OverflowUidPolicy, open_dir_opath, validate_safe_dir_chain};
 
 pub mod supervisor;
 pub mod worker;
@@ -367,7 +370,8 @@ impl fmt::Display for StartupError {
                 write!(f, "invalid --allow-root '{}': {reason}", path.display())
             }
             Self::InvalidPrivMp { path, reason } => {
-                write!(f, "invalid --priv-mp '{}': {reason}", path.display())
+                // `Debug` escapes control characters, which the path may contain.
+                write!(f, "invalid --priv-mp {path:?}: {reason}")
             }
             Self::UnreadableSuidDumpable { path, source } => {
                 write!(f, "failed to read '{}': {source}", path.display())
@@ -421,39 +425,72 @@ pub fn open_allow_roots(raw_roots: &[PathBuf]) -> Result<Vec<AllowRoot>, Startup
     Ok(opened)
 }
 
-/// Canonicalizes `--priv-mp` and verifies that both `--priv-mp` itself and every ancestor
-/// directory up to `/` are existing directories with all `+x` (`0o111`) traversal bits set so
-/// unprivileged `U1` workers can traverse `--priv-mp` after `setns(CLONE_NEWUSER)`.
-pub fn validate_and_canonicalize_priv_mp(priv_mp: &Path) -> Result<PathBuf, StartupError> {
-    let canon = fs::canonicalize(priv_mp).map_err(|e| StartupError::InvalidPrivMp {
-        path: priv_mp.to_path_buf(),
-        reason: format!("canonicalize failed: {e}"),
+/// Canonical `--priv-mp` directory and the identity of its inode when it was validated.
+///
+/// Workers open `path` again in their own mount namespace and compare it with `dev` and `ino`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedPrivMp {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Canonicalizes `--priv-mp` and verifies that only the daemon's user and root can replace it.
+///
+/// The directory and its ancestors must pass [`validate_safe_dir_chain`] for the effective UID.
+/// The canonical path must not be `/`, and must be accepted by [`parse_clean_abs_components`].
+///
+/// The directory and every ancestor up to `/` must also have all `+x` (`0o111`) traversal bits set.
+/// Workers enter `--priv-mp` before they drop privileges, so they do not depend on these bits; the
+/// check is kept as a conservative startup requirement.
+pub fn validate_and_canonicalize_priv_mp(priv_mp: &Path) -> Result<ValidatedPrivMp, StartupError> {
+    let invalid = |path: &Path, reason: String| StartupError::InvalidPrivMp {
+        path: path.to_path_buf(),
+        reason,
+    };
+
+    let (canon, mp_fd) = validate_safe_dir_chain(
+        priv_mp,
+        geteuid().as_raw(),
+        OverflowUidPolicy::UnmappedAncestorsOnly,
+    )
+    .map_err(|e| {
+        let reason = match e {
+            Errno::PERM => "it or an ancestor directory has an untrusted owner or is writable by \
+                            group or others"
+                .to_owned(),
+            e => format!("cannot open directory: {e}"),
+        };
+        invalid(priv_mp, reason)
     })?;
+    if canon == Path::new("/") {
+        return Err(invalid(&canon, "must not be the root directory".to_owned()));
+    }
+    parse_clean_abs_components(&canon).map_err(|e| invalid(&canon, e.to_string()))?;
 
     for dir in canon.ancestors() {
-        let meta = fs::metadata(dir).map_err(|e| StartupError::InvalidPrivMp {
-            path: dir.to_path_buf(),
-            reason: format!("stat failed: {e}"),
-        })?;
-        if !meta.is_dir() {
-            return Err(StartupError::InvalidPrivMp {
-                path: dir.to_path_buf(),
-                reason: "must be an existing directory".to_owned(),
-            });
-        }
+        let meta = fs::metadata(dir).map_err(|e| invalid(dir, format!("stat failed: {e}")))?;
         let mode = meta.permissions().mode();
         if (mode & 0o111) != 0o111 {
-            return Err(StartupError::InvalidPrivMp {
-                path: dir.to_path_buf(),
-                reason: format!(
+            return Err(invalid(
+                dir,
+                format!(
                     "mode {:04o} lacks required 0111 (+x) traversal bits",
                     mode & 0o7777
                 ),
-            });
+            ));
         }
     }
 
-    Ok(canon)
+    let st = fstat(&mp_fd).map_err(|e| invalid(&canon, format!("fstat failed: {e}")))?;
+    if st.st_nlink == 0 {
+        return Err(invalid(&canon, "directory is unlinked".to_owned()));
+    }
+    Ok(ValidatedPrivMp {
+        path: canon,
+        dev: st.st_dev,
+        ino: st.st_ino,
+    })
 }
 
 /// Checks that the `fs.suid_dumpable` sysctl file at `path` holds a safe mode (`0` or `2`).
@@ -473,8 +510,9 @@ pub fn check_suid_dumpable_at(path: &Path) -> Result<(), StartupError> {
 mod tests {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
+    use idmap_overlay_core::path_policy::PathPolicyError;
     use tempfile::TempDir;
 
     use super::*;
@@ -705,10 +743,19 @@ mod tests {
         fs::create_dir_all(&mp).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&mp, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            validate_and_canonicalize_priv_mp(&mp).unwrap(),
-            fs::canonicalize(&mp).unwrap()
-        );
+        let meta = fs::metadata(&mp).unwrap();
+        let link = tmp.path().join("link");
+        symlink(&mp, &link).unwrap();
+        for path in [&mp, &link] {
+            assert_eq!(
+                validate_and_canonicalize_priv_mp(path).unwrap(),
+                ValidatedPrivMp {
+                    path: fs::canonicalize(&mp).unwrap(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                }
+            );
+        }
 
         // 0700 ancestor of a 0755 priv_mp MUST fail closed.
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
@@ -724,6 +771,86 @@ mod tests {
         fs::set_permissions(&mp, fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(validate_and_canonicalize_priv_mp(&file_not_dir).is_err());
+    }
+
+    /// Creates a directory with exactly `mode`, regardless of the umask.
+    fn make_dir(path: &Path, mode: u32) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Validates `path`, which must be rejected, and returns the reason.
+    fn priv_mp_rejection(path: &Path) -> String {
+        match validate_and_canonicalize_priv_mp(path) {
+            Err(StartupError::InvalidPrivMp { reason, .. }) => reason,
+            other => panic!("expected InvalidPrivMp for {path:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn priv_mp_rejects_directories_that_others_can_replace() {
+        let tmp = TempDir::new().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        // The last case has a sticky ancestor, which is only accepted if root owns it.
+        for (parent_mode, mp_mode) in [
+            (0o755, 0o775),
+            (0o755, 0o777),
+            (0o755, 0o1777),
+            (0o777, 0o755),
+            (0o1777, 0o755),
+        ] {
+            let parent = tmp.path().join(format!("{parent_mode:o}_{mp_mode:o}"));
+            make_dir(&parent, parent_mode);
+            let mp = parent.join("mp");
+            make_dir(&mp, mp_mode);
+            let reason = priv_mp_rejection(&mp);
+            assert!(reason.contains("untrusted owner"), "{mp:?}: {reason}");
+        }
+    }
+
+    #[test]
+    fn priv_mp_rejects_root_directory() {
+        // `/` passes the ownership check only if we own it, which depends on the environment.
+        let want = if fs::metadata("/").unwrap().uid() == geteuid().as_raw() {
+            "must not be the root directory"
+        } else {
+            "untrusted owner"
+        };
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("link");
+        symlink("/", &link).unwrap();
+        for path in [Path::new("/"), &link] {
+            let reason = priv_mp_rejection(path);
+            assert!(reason.contains(want), "{path:?}: {reason}");
+        }
+    }
+
+    #[test]
+    fn priv_mp_rejects_forbidden_characters_without_printing_them_raw() {
+        let tmp = TempDir::new().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        for ch in ['\\', ',', ':', '\n', '\x7f'] {
+            let mp = base.join(format!("a{ch}b"));
+            make_dir(&mp, 0o755);
+            let path = mp.to_str().unwrap().to_owned();
+            let want = match ch {
+                '\\' => PathPolicyError::Backslash(path),
+                _ => PathPolicyError::ForbiddenChar { path, ch },
+            };
+            assert_eq!(priv_mp_rejection(&mp), want.to_string());
+            let message = validate_and_canonicalize_priv_mp(&mp)
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains(|c: char| c.is_control()), "{message:?}");
+        }
+
+        let not_utf8 = base.join(OsStr::from_bytes(b"a\xffb"));
+        make_dir(&not_utf8, 0o755);
+        assert_eq!(
+            priv_mp_rejection(&not_utf8),
+            PathPolicyError::InvalidUtf8.to_string()
+        );
     }
 
     #[test]

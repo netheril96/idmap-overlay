@@ -8,13 +8,13 @@
 //! `PR_SET_KEEPCAPS(0)`, creates a second `U1`-owned mount namespace, and configures `overlayfs`
 //! via `FSCONFIG_SET_STRING` (with layer paths anchored at the new `/`) + `userxattr` + `fsmount`.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use idmap_overlay_core::mount_policy::PropagatedMountFlags;
 use idmap_overlay_core::path_policy::{RelPath, ValidatedRelativeLayers};
 use idmap_overlay_core::proc_status::effective_overlay_caps;
-use rustix::fs::CWD;
+use rustix::fs::fstat;
 use rustix::io::Errno;
 
 use crate::backend::{LayerConfigBackend, MountError, WorkerPauseCreds};
@@ -24,28 +24,32 @@ use crate::sys::mount::{
     read_fs_context_log, unmount,
 };
 use crate::sys::ns;
+use crate::sys::openat2::{open_dir_opath, openat2_dir_beneath_raw};
 
 /// Linux 6.12 [`LayerConfigBackend`] implementation using an ephemeral private mount namespace
 /// and `priv_mp` attachment point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivMount612 {
     priv_mp: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 impl PrivMount612 {
-    /// Creates a `PrivMount612` backend anchored at `priv_mp`.
+    /// Creates a `PrivMount612` backend anchored at `priv_mp`, whose `st_dev` and `st_ino` were
+    /// `dev` and `ino` when it was validated. Workers refuse to use any other directory.
     ///
     /// Rejects non-absolute paths at construction so resolving `priv_mp` never depends on the
-    /// worker's current directory.
-    pub fn new(priv_mp: PathBuf) -> Result<Self, MountError> {
-        if !priv_mp.is_absolute() {
+    /// worker's current directory. Also rejects `/`, which workers cannot open beneath itself.
+    pub fn new(priv_mp: PathBuf, dev: u64, ino: u64) -> Result<Self, MountError> {
+        if !priv_mp.is_absolute() || priv_mp == Path::new("/") {
             return Err(MountError::with_detail(
                 "PrivMount612::new",
                 Errno::INVAL,
-                "priv_mp must be an absolute path",
+                "priv_mp must be an absolute path other than /",
             ));
         }
-        Ok(Self { priv_mp })
+        Ok(Self { priv_mp, dev, ino })
     }
 
     /// Returns the configured private mountpoint path.
@@ -53,6 +57,27 @@ impl PrivMount612 {
     pub fn priv_mp(&self) -> &Path {
         &self.priv_mp
     }
+}
+
+/// Opens the directory `rel_mp` beneath `root_fd` without following symlinks, and verifies that it
+/// is the inode identified by `expected_dev` and `expected_ino`.
+fn open_verified_priv_mp(
+    root_fd: impl AsFd,
+    rel_mp: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<OwnedFd, MountError> {
+    let mp_fd = openat2_dir_beneath_raw(root_fd, rel_mp, false)
+        .map_err(|e| MountError::new("openat2(priv_mp)", e))?;
+    let st = fstat(&mp_fd).map_err(|e| MountError::new("fstat(priv_mp)", e))?;
+    if (st.st_dev, st.st_ino) != (expected_dev, expected_ino) {
+        return Err(MountError::with_detail(
+            "verify(priv_mp inode)",
+            Errno::PERM,
+            "priv_mp is not the directory validated at startup",
+        ));
+    }
+    Ok(mp_fd)
 }
 
 /// Absolute layer paths passed to `fsconfig`, resolved after `pivot_root` into the backing tree.
@@ -116,16 +141,27 @@ impl LayerConfigBackend for PrivMount612 {
         ns::unshare_mount_ns().map_err(|e| MountError::new("unshare(CLONE_NEWNS)", e))?;
         make_mount_tree_private().map_err(|e| MountError::new("mount(/, MS_REC|MS_PRIVATE)", e))?;
 
-        // 2. Attach the detached idmapped tree onto `priv_mp` and immediately drop `idmap_tfd`.
+        // 2. Attach the detached idmapped tree onto `priv_mp`, after checking that it is still the
+        // directory validated at startup. It must be opened after `unshare`, because `move_mount`
+        // rejects a target in another mount namespace.
+        let rel_mp = self
+            .priv_mp
+            .strip_prefix("/")
+            .map_err(|_| MountError::new("strip_prefix(priv_mp)", Errno::INVAL))?;
+        let slash_fd = open_dir_opath("/").map_err(|e| MountError::new("open(/)", e))?;
+        let mp_fd = open_verified_priv_mp(&slash_fd, rel_mp, self.dev, self.ino)?;
+        drop(slash_fd);
         move_mount(
             &idmap_tfd,
             "",
-            CWD,
-            &self.priv_mp,
-            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+            &mp_fd,
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
         )
         .map_err(|e| MountError::new("move_mount(idmap_tfd -> priv_mp)", e))?;
         drop(idmap_tfd);
+        // `mp_fd` refers to the directory below the new mount, so `chdir` must use the path.
+        drop(mp_fd);
 
         // 3. Make the idmapped tree our root and detach the host root, so layer paths cannot
         // resolve outside it. This must precede `setns`: once we enter `U1` and unshare again, the
@@ -216,8 +252,12 @@ impl LayerConfigBackend for PrivMount612 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
     use idmap_overlay_core::ids::{PauseGid, PauseUid};
     use idmap_overlay_core::options::NonEmptyVec;
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -226,15 +266,39 @@ mod tests {
     }
 
     #[test]
-    fn priv_mount_612_accepts_absolute_and_rejects_relative_priv_mp() {
-        let backend = PrivMount612::new(PathBuf::from("/run/idmap-overlayd/mp")).unwrap();
+    fn priv_mount_612_accepts_absolute_and_rejects_relative_or_root_priv_mp() {
+        let backend = PrivMount612::new(PathBuf::from("/run/idmap-overlayd/mp"), 1, 2).unwrap();
         assert_eq!(backend.priv_mp(), Path::new("/run/idmap-overlayd/mp"));
 
-        for rel in ["", "mp", "./mp", "../mp"] {
-            let err = PrivMount612::new(PathBuf::from(rel)).unwrap_err();
-            assert_eq!(err.errno(), Errno::INVAL);
-            assert_eq!(err.step(), "PrivMount612::new");
+        for bad in ["", "mp", "./mp", "../mp", "/", "//", "/."] {
+            let err = PrivMount612::new(PathBuf::from(bad), 1, 2).unwrap_err();
+            assert_eq!(err.errno(), Errno::INVAL, "{bad:?}");
+            assert_eq!(err.step(), "PrivMount612::new", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn open_verified_priv_mp_accepts_only_the_expected_inode() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("run/mp")).unwrap();
+        symlink("run", tmp.path().join("link")).unwrap();
+        let root_fd = open_dir_opath(tmp.path()).unwrap();
+        let meta = fs::metadata(tmp.path().join("run/mp")).unwrap();
+        let (dev, ino) = (meta.dev(), meta.ino());
+        let open = |rel: &str, dev, ino| open_verified_priv_mp(&root_fd, Path::new(rel), dev, ino);
+
+        let st = fstat(open("run/mp", dev, ino).unwrap()).unwrap();
+        assert_eq!((st.st_dev, st.st_ino), (dev, ino));
+
+        for (dev, ino) in [(dev + 1, ino), (dev, ino + 1)] {
+            let err = open("run/mp", dev, ino).unwrap_err();
+            assert_eq!(err.errno(), Errno::PERM);
+            assert_eq!(err.step(), "verify(priv_mp inode)");
+        }
+
+        let err = open("link/mp", dev, ino).unwrap_err();
+        assert_eq!(err.errno(), Errno::LOOP);
+        assert_eq!(err.step(), "openat2(priv_mp)");
     }
 
     #[test]

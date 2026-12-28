@@ -68,7 +68,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let backend = match PrivMount612::new(priv_mp) {
+    let backend = match PrivMount612::new(priv_mp.path, priv_mp.dev, priv_mp.ino) {
         Ok(b) => b,
         Err(err) => {
             eprintln!("idmap-overlayd: {err}");
