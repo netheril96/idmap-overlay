@@ -8,3 +8,4 @@ pub mod proc_map;
 pub mod proc_status;
 pub mod proto;
 pub mod subid;
+pub mod suid_dumpable;
