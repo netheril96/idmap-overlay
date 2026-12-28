@@ -2,6 +2,7 @@
 //! authorization, `openat2` backing-directory verification, `MOUNT_ATTR_IDMAP` creation,
 //! privileged-FD scrubbing, and `LayerConfigBackend` delegation.
 
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -10,7 +11,9 @@ use std::time::Duration;
 
 use idmap_overlay_core::compose::{ComposeError, choose_worker_pause_id, compose_idmap};
 use idmap_overlay_core::ids::{HostGid, HostUid, PauseGid, PauseUid};
-use idmap_overlay_core::mount_policy::{MountPolicyError, MountSummary, is_allowed_fs_magic};
+use idmap_overlay_core::mount_policy::{
+    MountPolicyError, MountSummary, check_init_path_mounts, is_allowed_fs_magic,
+};
 use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
 use idmap_overlay_core::path_policy::{
     PathPolicyError, RelPath, ValidatedRelativeLayers, compute_common_ancestor, match_allow_root,
@@ -33,12 +36,17 @@ use crate::sys::ns::{
     create_mapping_userns, get_mntns_id, lookup_username_by_uid, pidfd_get_mnt_ns,
     pidfd_get_user_ns, set_dumpable,
 };
-use crate::sys::openat2::{is_unlinked_or_deleted, openat2_dir_beneath, readlink_proc_fd};
+use crate::sys::openat2::{
+    is_unlinked_or_deleted, openat2_dir_beneath, openat2_dir_beneath_raw, readlink_proc_fd,
+};
 use crate::sys::sock::{
     SockRecvError, peer_cred, peer_pidfd, pidfd_is_alive, recv_with_fds, send_with_fds,
     set_socket_timeouts,
 };
-use crate::sys::statmount::{statmount, statx_mnt_id_unique};
+use crate::sys::statmount::{listmount_descendants, statmount, statx_mnt_id_unique};
+
+/// Mount namespace ID that stands for the worker's own mount namespace.
+const SELF_MNT_NS_ID: u64 = 0;
 
 /// Flags for cloning the backing tree from its already verified directory FD.
 ///
@@ -97,6 +105,13 @@ fn path_policy_errno(err: &PathPolicyError) -> Errno {
         PathPolicyError::OutsideAllowRoots { .. } | PathPolicyError::NotUnderBase { .. } => {
             Errno::PERM
         }
+        _ => Errno::INVAL,
+    }
+}
+
+fn mount_policy_errno(err: &MountPolicyError) -> Errno {
+    match err {
+        MountPolicyError::DisallowedFilesystem { .. } => Errno::PERM,
         _ => Errno::INVAL,
     }
 }
@@ -276,6 +291,14 @@ trait MountInspector {
     /// Returns the properties of mount `mnt_id` in the mount namespace `mnt_ns_id`, or
     /// `Errno::NOENT` if that namespace has no such mount.
     fn stat_mount(&self, mnt_id: u64, mnt_ns_id: u64) -> rustix::io::Result<MountSummary>;
+
+    /// Returns all mounts beneath mount `mnt_id` in the mount namespace `mnt_ns_id`, not including
+    /// `mnt_id` itself.
+    fn list_descendant_mounts(
+        &self,
+        mnt_id: u64,
+        mnt_ns_id: u64,
+    ) -> rustix::io::Result<Vec<MountSummary>>;
 }
 
 /// [`MountInspector`] that asks the kernel.
@@ -289,6 +312,40 @@ impl MountInspector for KernelMountInspector {
     fn stat_mount(&self, mnt_id: u64, mnt_ns_id: u64) -> rustix::io::Result<MountSummary> {
         statmount(mnt_id, mnt_ns_id)
     }
+
+    fn list_descendant_mounts(
+        &self,
+        mnt_id: u64,
+        mnt_ns_id: u64,
+    ) -> rustix::io::Result<Vec<MountSummary>> {
+        listmount_descendants(mnt_id, mnt_ns_id)
+    }
+}
+
+/// Checks that `fd`, called `what` in errors, is on a mount in the mount namespace `mnt_ns_id`
+/// with a filesystem in the allowlist, and returns that mount.
+fn check_mount_of_fd(
+    fd: BorrowedFd<'_>,
+    what: impl fmt::Display,
+    mnt_ns_id: u64,
+    inspector: &dyn MountInspector,
+) -> Result<MountSummary, WorkerOutcome> {
+    let mnt_id = inspector
+        .mnt_id_unique(fd)
+        .map_err(|e| WorkerOutcome::err(e, format!("get mount ID of {what} failed: {e}")))?;
+    let mount = inspector
+        .stat_mount(mnt_id, mnt_ns_id)
+        .map_err(|e| WorkerOutcome::err(e, format!("statmount on {what} failed: {e}")))?;
+    if !is_allowed_fs_magic(mount.sb_magic) {
+        let err = MountPolicyError::DisallowedFilesystem {
+            magic: mount.sb_magic,
+        };
+        return Err(WorkerOutcome::err(
+            mount_policy_errno(&err),
+            format!("{what}: {err}"),
+        ));
+    }
+    Ok(mount)
 }
 
 /// Checks that every backing FD is on a mount in the peer's mount namespace `peer_mnt_ns_id`, with
@@ -299,23 +356,64 @@ fn check_backing_filesystems(
     inspector: &dyn MountInspector,
 ) -> Result<(), WorkerOutcome> {
     for (idx, fd) in recv_fds.iter().enumerate() {
-        let mnt_id = inspector.mnt_id_unique(fd.as_fd()).map_err(|e| {
-            WorkerOutcome::err(e, format!("get mount ID of backing fd {idx} failed: {e}"))
-        })?;
-        let mount = inspector.stat_mount(mnt_id, peer_mnt_ns_id).map_err(|e| {
-            WorkerOutcome::err(e, format!("statmount on backing fd {idx} failed: {e}"))
-        })?;
-        if !is_allowed_fs_magic(mount.sb_magic) {
-            let err = MountPolicyError::DisallowedFilesystem {
-                magic: mount.sb_magic,
-            };
-            return Err(WorkerOutcome::err(
-                Errno::PERM,
-                format!("backing fd {idx}: {err}"),
-            ));
-        }
+        let what = format_args!("backing fd {idx}");
+        check_mount_of_fd(fd.as_fd(), what, peer_mnt_ns_id, inspector)?;
     }
     Ok(())
+}
+
+/// Opens `common_base`, which is `rel_base` beneath `allow_root`, without ever looking up a path on
+/// a filesystem outside the allowlist: on a FUSE filesystem, that could block on its server.
+///
+/// `open_dir` opens a path beneath a directory as an `O_PATH` FD without following symlinks. If its
+/// last argument is true, it must fail with `Errno::XDEV` instead of entering another mount.
+fn open_common_base(
+    allow_root: &AllowRoot,
+    common_base: &Path,
+    rel_base: &RelPath,
+    inspector: &dyn MountInspector,
+    mut open_dir: impl FnMut(BorrowedFd<'_>, &str, bool) -> rustix::io::Result<OwnedFd>,
+) -> Result<OwnedFd, WorkerOutcome> {
+    let root_fd = allow_root.fd.as_fd();
+    let root_mount = check_mount_of_fd(root_fd, "allow-root", SELF_MNT_NS_ID, inspector)?;
+
+    let open_err = |path: &str, e: Errno| {
+        WorkerOutcome::err(e, format!("openat2(allow_root, '{path}') failed: {e}"))
+    };
+    match open_dir(root_fd, rel_base.as_str(), true) {
+        Err(Errno::XDEV) => {}
+        result => return result.map_err(|e| open_err(rel_base.as_str(), e)),
+    }
+
+    // There is another mount on the way. Reject a disallowed one before entering it.
+    let descendants = inspector
+        .list_descendant_mounts(root_mount.mnt_id, SELF_MNT_NS_ID)
+        .map_err(|e| WorkerOutcome::err(e, format!("listmount on allow-root failed: {e}")))?;
+    check_init_path_mounts(&allow_root.path, common_base, &descendants).map_err(|e| {
+        WorkerOutcome::err(mount_policy_errno(&e), format!("path to common_base: {e}"))
+    })?;
+
+    // Mounts may have changed since then, so enter one component at a time, and check each mount
+    // entered before looking anything up on it.
+    let mut open_component = |dir: BorrowedFd<'_>, name: &str| match open_dir(dir, name, true) {
+        Err(Errno::XDEV) => {
+            let fd = open_dir(dir, name, false).map_err(|e| open_err(name, e))?;
+            check_mount_of_fd(
+                fd.as_fd(),
+                "mount on the path to common_base",
+                SELF_MNT_NS_ID,
+                inspector,
+            )?;
+            Ok(fd)
+        }
+        result => result.map_err(|e| open_err(name, e)),
+    };
+    let mut components = rel_base.as_str().split('/');
+    let mut dir = open_component(root_fd, components.next().unwrap_or("."))?;
+    for name in components {
+        dir = open_component(dir.as_fd(), name)?;
+    }
+    Ok(dir)
 }
 
 /// Validates every backing directory FD and pins their common ancestor beneath an allow-root.
@@ -403,10 +501,13 @@ fn validate_and_prepare_layers_with(
 
     // Open `common_base` strictly beneath the pinned `allow_root_fd` with RESOLVE_BENEATH |
     // RESOLVE_NO_SYMLINKS, closing any intermediate symlink escape out of `--allow-root`.
-    let base_fd =
-        openat2_dir_beneath(&allow_roots[root_idx].fd, &rel_base, false).map_err(|e| {
-            WorkerOutcome::err(e, format!("openat2(allow_root, '{rel_base}') failed: {e}"))
-        })?;
+    let base_fd = open_common_base(
+        &allow_roots[root_idx],
+        &common_base,
+        &rel_base,
+        inspector,
+        |dir, path, no_xdev| openat2_dir_beneath_raw(dir, path, no_xdev),
+    )?;
 
     let bst = fstat(&base_fd)
         .map_err(|e| WorkerOutcome::err(e, format!("fstat(common_base) failed: {e}")))?;
@@ -674,7 +775,8 @@ impl<B: LayerConfigBackend> MountWorker<B> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
     use std::os::fd::{AsRawFd, RawFd};
     use std::process::Command;
 
@@ -1083,53 +1185,105 @@ mod tests {
     const EXT4_MAGIC: u64 = 0xEF53;
     const FUSE_MAGIC: u64 = 0x6573_5546;
 
-    /// Mount namespace `PEER_MNT_NS_ID` with one mount, which every FD is on unless overridden.
+    /// The peer's mount namespace, with one mount that every FD is on unless mapped to another, and
+    /// the worker's own.
     struct FakeMountInspector {
-        mounts: HashMap<u64, MountSummary>,
-        mnt_id_overrides: HashMap<RawFd, rustix::io::Result<u64>>,
+        /// Mounts by mount namespace ID and mount ID. In the worker's own namespace, all others are
+        /// beneath the allow-root's mount.
+        mounts: HashMap<(u64, u64), MountSummary>,
+        /// Mounts that appear only after mounts have been listed.
+        unlisted: HashSet<u64>,
+        mnt_ids: RefCell<HashMap<RawFd, rustix::io::Result<u64>>>,
     }
 
     impl FakeMountInspector {
-        const DEFAULT_MNT_ID: u64 = 100;
+        const PEER_MNT_ID: u64 = 100;
+        const ALLOW_ROOT_MNT_ID: u64 = 200;
 
+        /// Creates an inspector whose peer namespace has only a mount with `sb_magic`.
         fn new(sb_magic: u64) -> Self {
             Self {
                 mounts: HashMap::new(),
-                mnt_id_overrides: HashMap::new(),
+                unlisted: HashSet::new(),
+                mnt_ids: RefCell::new(HashMap::new()),
             }
-            .with_mount(Self::DEFAULT_MNT_ID, sb_magic)
+            .with_mount(PEER_MNT_NS_ID, Self::PEER_MNT_ID, sb_magic, "/")
         }
 
-        fn with_mount(mut self, mnt_id: u64, sb_magic: u64) -> Self {
+        fn with_allow_root(self, root: &AllowRoot, sb_magic: u64) -> Self {
+            self.with_mnt_id(&root.fd, Ok(Self::ALLOW_ROOT_MNT_ID))
+                .with_mount(
+                    SELF_MNT_NS_ID,
+                    Self::ALLOW_ROOT_MNT_ID,
+                    sb_magic,
+                    &root.path,
+                )
+        }
+
+        fn with_mount(
+            mut self,
+            mnt_ns_id: u64,
+            mnt_id: u64,
+            sb_magic: u64,
+            mnt_point: impl Into<PathBuf>,
+        ) -> Self {
             let mount = MountSummary {
                 mnt_id,
                 sb_magic,
                 is_read_only: false,
                 is_noexec: false,
                 is_nosymfollow: false,
-                mnt_point: PathBuf::from("/"),
+                mnt_point: mnt_point.into(),
             };
-            self.mounts.insert(mnt_id, mount);
+            self.mounts.insert((mnt_ns_id, mnt_id), mount);
             self
         }
 
-        fn with_mnt_id(mut self, fd: &OwnedFd, mnt_id: rustix::io::Result<u64>) -> Self {
-            self.mnt_id_overrides.insert(fd.as_raw_fd(), mnt_id);
+        fn with_unlisted(mut self, mnt_id: u64) -> Self {
+            self.unlisted.insert(mnt_id);
             self
+        }
+
+        fn with_mnt_id(self, fd: &OwnedFd, mnt_id: rustix::io::Result<u64>) -> Self {
+            self.set_mnt_id(fd, mnt_id);
+            self
+        }
+
+        fn set_mnt_id(&self, fd: &OwnedFd, mnt_id: rustix::io::Result<u64>) {
+            self.mnt_ids.borrow_mut().insert(fd.as_raw_fd(), mnt_id);
         }
     }
 
     impl MountInspector for FakeMountInspector {
         fn mnt_id_unique(&self, fd: BorrowedFd<'_>) -> rustix::io::Result<u64> {
-            self.mnt_id_overrides
+            self.mnt_ids
+                .borrow()
                 .get(&fd.as_raw_fd())
                 .copied()
-                .unwrap_or(Ok(Self::DEFAULT_MNT_ID))
+                .unwrap_or(Ok(Self::PEER_MNT_ID))
         }
 
         fn stat_mount(&self, mnt_id: u64, mnt_ns_id: u64) -> rustix::io::Result<MountSummary> {
-            assert_eq!(mnt_ns_id, PEER_MNT_NS_ID);
-            self.mounts.get(&mnt_id).cloned().ok_or(Errno::NOENT)
+            self.mounts
+                .get(&(mnt_ns_id, mnt_id))
+                .cloned()
+                .ok_or(Errno::NOENT)
+        }
+
+        fn list_descendant_mounts(
+            &self,
+            mnt_id: u64,
+            mnt_ns_id: u64,
+        ) -> rustix::io::Result<Vec<MountSummary>> {
+            self.stat_mount(mnt_id, mnt_ns_id)?;
+            Ok(self
+                .mounts
+                .iter()
+                .filter(|((ns, id), _)| {
+                    *ns == mnt_ns_id && *id != mnt_id && !self.unlisted.contains(id)
+                })
+                .map(|(_, mount)| mount.clone())
+                .collect())
         }
     }
 
@@ -1186,7 +1340,7 @@ mod tests {
         for (inspector, want_errno, want_message) in [
             (
                 fake()
-                    .with_mount(101, FUSE_MAGIC)
+                    .with_mount(PEER_MNT_NS_ID, 101, FUSE_MAGIC, "/fuse")
                     .with_mnt_id(&fds[1], Ok(101)),
                 Errno::PERM,
                 "backing fd 1: filesystem is not allowed",
@@ -1223,6 +1377,148 @@ mod tests {
         }
     }
 
+    const ZFS_MAGIC: u64 = 0x2FC1_2FC1;
+
+    /// Result of [`run_open_common_base`]: the identity of the opened directory, or the error.
+    type OpenedBase = Result<(u64, u64), (Errno, String)>;
+
+    /// Opens `rel_base` beneath `root`. If `crossing` is a path component and a mount ID, pretends
+    /// that this mount is attached at that component.
+    ///
+    /// Also returns every path passed to `open_dir`, with its `no_xdev` argument.
+    fn run_open_common_base(
+        root: &AllowRoot,
+        rel_base: &str,
+        inspector: &FakeMountInspector,
+        crossing: Option<(&str, u64)>,
+    ) -> (OpenedBase, Vec<(String, bool)>) {
+        let rel_base = RelPath::parse(rel_base).unwrap();
+        let mut opened = Vec::new();
+        let result = open_common_base(
+            root,
+            &rel_base.join_under(&root.path),
+            &rel_base,
+            inspector,
+            |dir, path, no_xdev| {
+                opened.push((path.to_owned(), no_xdev));
+                let crossed = crossing.filter(|(name, _)| path.split('/').any(|c| c == *name));
+                if crossed.is_some() && no_xdev {
+                    return Err(Errno::XDEV);
+                }
+                let fd = openat2_dir_beneath_raw(dir, path, no_xdev)?;
+                if let Some((_, mnt_id)) = crossed {
+                    inspector.set_mnt_id(&fd, Ok(mnt_id));
+                }
+                Ok(fd)
+            },
+        );
+        let result = match result {
+            Ok(fd) => {
+                let st = fstat(&fd).unwrap();
+                Ok((st.st_dev, st.st_ino))
+            }
+            Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
+            Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
+        };
+        (result, opened)
+    }
+
+    fn open_root_with_nested_dirs(tmp: &TempDir) -> AllowRoot {
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        std::os::unix::fs::symlink("a", tmp.path().join("link")).unwrap();
+        open_allow_roots(&[tmp.path().to_path_buf()])
+            .unwrap()
+            .remove(0)
+    }
+
+    fn dir_identity(path: &Path) -> (u64, u64) {
+        let st = fstat(open_dir_opath(path).unwrap()).unwrap();
+        (st.st_dev, st.st_ino)
+    }
+
+    #[test]
+    fn open_common_base_rejects_allow_root_on_disallowed_filesystem_before_any_lookup() {
+        let tmp = TempDir::new().unwrap();
+        let root = open_root_with_nested_dirs(&tmp);
+        const AUTOFS_MAGIC: u64 = 0x0187;
+        for (magic, hex) in [(FUSE_MAGIC, "0x65735546"), (AUTOFS_MAGIC, "0x187")] {
+            // The peer's mount is allowed, so only the allow-root's own mount can be at fault.
+            let inspector = FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&root, magic);
+            let (result, opened) = run_open_common_base(&root, "a/b", &inspector, None);
+            let want = format!("allow-root: filesystem is not allowed (magic {hex})");
+            assert_eq!(result, Err((Errno::PERM, want)));
+            assert_eq!(opened, []);
+        }
+    }
+
+    #[test]
+    fn open_common_base_uses_one_lookup_and_never_retries_unless_a_mount_is_in_the_way() {
+        let tmp = TempDir::new().unwrap();
+        let root = open_root_with_nested_dirs(&tmp);
+        let inspector = FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&root, EXT4_MAGIC);
+
+        for (rel, want) in [
+            ("a/b", Ok(dir_identity(&root.path.join("a/b")))),
+            (".", Ok(dir_identity(&root.path))),
+            ("a/missing", Err(Errno::NOENT)),
+            ("link/b", Err(Errno::LOOP)),
+        ] {
+            let (result, opened) = run_open_common_base(&root, rel, &inspector, None);
+            assert_eq!(result.map_err(|(errno, _)| errno), want, "{rel}");
+            assert_eq!(opened, [(rel.to_owned(), true)]);
+        }
+    }
+
+    #[test]
+    fn open_common_base_checks_every_mount_it_crosses() {
+        const CROSSED_MNT_ID: u64 = 201;
+        let tmp = TempDir::new().unwrap();
+        let root = open_root_with_nested_dirs(&tmp);
+        // Returns an inspector with a mount at `at`, which the path to `common_base` crosses.
+        let with_crossed = |at: &str, magic: u64| {
+            FakeMountInspector::new(EXT4_MAGIC)
+                .with_allow_root(&root, EXT4_MAGIC)
+                .with_mount(SELF_MNT_NS_ID, CROSSED_MNT_ID, magic, root.path.join(at))
+        };
+        let run = |rel: &str, crossing: &str, inspector: &FakeMountInspector| {
+            run_open_common_base(&root, rel, inspector, Some((crossing, CROSSED_MNT_ID)))
+        };
+        let calls = |calls: &[(&str, bool)]| -> Vec<(String, bool)> {
+            calls.iter().map(|(p, x)| ((*p).to_owned(), *x)).collect()
+        };
+
+        // A listed FUSE mount is never entered.
+        let (result, opened) = run("a/b", "a", &with_crossed("a", FUSE_MAGIC));
+        let want = "path to common_base: filesystem is not allowed (magic 0x65735546)";
+        assert_eq!(result, Err((Errno::PERM, want.to_owned())));
+        assert_eq!(opened, calls(&[("a/b", true)]));
+
+        // One mounted after the listing is noticed before looking up `b` on it.
+        let raced = with_crossed("a", FUSE_MAGIC).with_unlisted(CROSSED_MNT_ID);
+        let (result, opened) = run("a/b", "a", &raced);
+        let want = "mount on the path to common_base: filesystem is not allowed (magic 0x65735546)";
+        assert_eq!(result, Err((Errno::PERM, want.to_owned())));
+        assert_eq!(opened, calls(&[("a/b", true), ("a", true), ("a", false)]));
+
+        // An allowed mount is entered, and only at the component where it is attached.
+        let (result, opened) = run("a/b", "a", &with_crossed("a", ZFS_MAGIC));
+        assert_eq!(result, Ok(dir_identity(&root.path.join("a/b"))));
+        assert_eq!(
+            opened,
+            calls(&[("a/b", true), ("a", true), ("a", false), ("b", true)])
+        );
+
+        // An error past the crossing is reported as is.
+        let (result, opened) = run("a/missing", "a", &with_crossed("a", ZFS_MAGIC));
+        assert_eq!(result.map_err(|(errno, _)| errno), Err(Errno::NOENT));
+        assert_eq!(opened.last(), Some(&("missing".to_owned(), true)));
+
+        // The allow-root itself is `common_base`.
+        let (result, opened) = run(".", ".", &with_crossed("", ZFS_MAGIC));
+        assert_eq!(result, Ok(dir_identity(&root.path)));
+        assert_eq!(opened, calls(&[(".", true), (".", true), (".", false)]));
+    }
+
     #[test]
     fn worker_rejects_non_dir_unlinked_dir_and_outside_allow_root_backing_fds() {
         let Some((allowed_u, allowed_g)) = own_allowed_ranges() else {
@@ -1240,7 +1536,8 @@ mod tests {
         fs::write(&regular_file, b"not-a-dir").unwrap();
         let allow_roots = open_allow_roots(std::slice::from_ref(&allowed_dir)).unwrap();
 
-        let inspector = FakeMountInspector::new(EXT4_MAGIC);
+        let inspector =
+            FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&allow_roots[0], EXT4_MAGIC);
         let assert_rejected = |fd: OwnedFd, want_errno: Errno, want_message: &str| {
             match validate_and_prepare_layers_with(
                 &req,
@@ -1298,13 +1595,12 @@ mod tests {
             &allowed_u,
             &allowed_g,
             PEER_MNT_NS_ID,
-            &FakeMountInspector::new(EXT4_MAGIC),
+            &FakeMountInspector::new(EXT4_MAGIC).with_allow_root(&allow_roots[0], EXT4_MAGIC),
         )
         .unwrap();
 
         let got = fstat(&base_fd).unwrap();
-        let want = fstat(open_dir_opath(&base).unwrap()).unwrap();
-        assert_eq!((got.st_dev, got.st_ino), (want.st_dev, want.st_ino));
+        assert_eq!((got.st_dev, got.st_ino), dir_identity(&base));
         let lowers = ["l1", "l2/diff"].map(|rel| RelPath::parse(rel).unwrap());
         assert_eq!(
             layers,
