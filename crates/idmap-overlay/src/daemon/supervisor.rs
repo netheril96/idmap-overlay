@@ -2,6 +2,7 @@
 //! per-connection `fork()` workers and monotonic `SIGKILL` watchdog deadlines.
 
 use std::fs;
+use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,15 @@ use crate::sys::ns::fork_process;
 use crate::sys::sock::{SignalFd, ignore_sigpipe, reset_signals_for_worker};
 
 const LISTEN_BACKLOG: i32 = 64;
+
+/// How long to stop accepting connections after a first failure, doubled for each further one.
+const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Upper bound on the time to stop accepting connections after repeated failures.
+const MAX_ACCEPT_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Number of messages that [`LogRateLimiter`] allows at once after a quiet period.
+const LOG_BURST: u64 = 16;
 
 /// Listening Unix `SOCK_SEQPACKET` socket managed by the supervisor.
 pub enum ListenerSocket {
@@ -201,6 +211,134 @@ fn deadline_after(now: Instant, timeout: Duration) -> Instant {
     now.checked_add(timeout).unwrap_or(now)
 }
 
+/// Pauses accepting connections for increasing times while accepting or forking keeps failing.
+///
+/// A failed `accept4` can leave the connection queued. Without a pause, `poll()` would report the
+/// listener as ready again at once, and the supervisor would spin.
+struct AcceptBackoff {
+    next_delay: Duration,
+    retry_at: Option<Instant>,
+}
+
+impl AcceptBackoff {
+    fn new() -> Self {
+        Self {
+            next_delay: INITIAL_ACCEPT_BACKOFF,
+            retry_at: None,
+        }
+    }
+
+    /// Starts a pause at `now`, twice as long as the previous one up to [`MAX_ACCEPT_BACKOFF`].
+    fn record_failure(&mut self, now: Instant) {
+        self.retry_at = Some(deadline_after(now, self.next_delay));
+        self.next_delay = (self.next_delay * 2).min(MAX_ACCEPT_BACKOFF);
+    }
+
+    /// Ends the pause and makes the next one short again.
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Returns when the current pause ends, or `None` if there is none at `now`.
+    fn active_until(&self, now: Instant) -> Option<Instant> {
+        self.retry_at.filter(|&retry_at| now < retry_at)
+    }
+}
+
+/// Whether the supervisor currently waits for new connections.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AcceptState {
+    Accepting,
+    /// Not before the given time, because accepting or forking failed.
+    PausedUntil(Instant),
+    /// Not until a worker exits, or never again because of a shutdown.
+    Stopped,
+}
+
+impl AcceptState {
+    fn new(can_accept: bool, backoff: &AcceptBackoff, now: Instant) -> Self {
+        if !can_accept {
+            Self::Stopped
+        } else if let Some(retry_at) = backoff.active_until(now) {
+            Self::PausedUntil(retry_at)
+        } else {
+            Self::Accepting
+        }
+    }
+}
+
+/// Returns whether the supervisor should try again after `accept4` failed with `err`: resources
+/// may become available, or only that one connection was affected.
+fn is_recoverable_accept_error(err: Errno) -> bool {
+    matches!(
+        err,
+        Errno::MFILE
+            | Errno::NFILE
+            | Errno::NOMEM
+            | Errno::NOBUFS
+            | Errno::CONNRESET
+            | Errno::CONNABORTED
+            | Errno::PROTO
+            | Errno::PERM
+    )
+}
+
+/// Token bucket that allows [`LOG_BURST`] messages at once and one per second after that.
+struct LogRateLimiter {
+    tokens: u64,
+    /// When the last token was added. Always the time of the last call while the bucket is full.
+    last_refill: Instant,
+    suppressed: u64,
+}
+
+impl LogRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: LOG_BURST,
+            last_refill: now,
+            suppressed: 0,
+        }
+    }
+
+    /// Decides about one message at `now`. Returns `None` if it must be dropped, and otherwise the
+    /// number of messages dropped since the last one that was allowed.
+    fn allow(&mut self, now: Instant) -> Option<u64> {
+        let refill = now.saturating_duration_since(self.last_refill).as_secs();
+        self.tokens = self.tokens.saturating_add(refill).min(LOG_BURST);
+        self.last_refill = if self.tokens == LOG_BURST {
+            self.last_refill.max(now)
+        } else {
+            // Keep the rest of the current second for the next token.
+            deadline_after(self.last_refill, Duration::from_secs(refill))
+        };
+
+        if self.tokens == 0 {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.tokens -= 1;
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+/// Formats the log line for a recoverable failure of `action`, with a final newline.
+fn format_failure_log_line(action: &str, err: Errno, suppressed: u64) -> String {
+    let note = match suppressed {
+        0 => String::new(),
+        n => format!(" ({n} earlier messages suppressed)"),
+    };
+    format!("idmap-overlayd: failed to {action}: {err}{note}\n")
+}
+
+/// Logs a recoverable failure of `action` to stderr, unless `limiter` drops the message.
+fn log_failure(limiter: &mut LogRateLimiter, now: Instant, action: &str, err: Errno) {
+    if let Some(suppressed) = limiter.allow(now) {
+        let line = format_failure_log_line(action, err, suppressed);
+        // There is nowhere to report a failure, and `eprintln!` would panic on it.
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+}
+
 fn enforce_deadlines(
     active_workers: &mut [ActiveWorker],
     now: Instant,
@@ -220,6 +358,7 @@ fn enforce_deadlines(
 fn compute_poll_timeout(
     active_workers: &[ActiveWorker],
     shutdown_deadline: Option<Instant>,
+    accept_state: AcceptState,
     now: Instant,
 ) -> Option<Timespec> {
     let mut earliest: Option<Instant> = None;
@@ -239,6 +378,13 @@ fn compute_poll_timeout(
         earliest = Some(match earliest {
             Some(cur) => cur.min(sd),
             None => sd,
+        });
+    }
+
+    if let AcceptState::PausedUntil(retry_at) = accept_state {
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(retry_at),
+            None => retry_at,
         });
     }
 
@@ -325,6 +471,8 @@ pub fn run_supervisor(
     let mut stats = SupervisorStats::default();
     let mut shutting_down = false;
     let mut shutdown_deadline: Option<Instant> = None;
+    let mut backoff = AcceptBackoff::new();
+    let mut log_limiter = LogRateLimiter::new(Instant::now());
 
     loop {
         let (Some(signals), Some(listen_socket)) = (&signal_fd, &listener) else {
@@ -351,13 +499,15 @@ pub fn run_supervisor(
             }
         }
 
-        let timeout = compute_poll_timeout(&active_workers, shutdown_deadline, now);
-        // Omit `listen_fd` from `poll()` while saturated (`active_workers.len() >= max_workers`)
-        // to avoid level-triggered POLLIN busy-spin and apply clean kernel listen-backlog pressure.
-        let poll_listen_fd = if !shutting_down && active_workers.len() < opts.max_workers {
-            Some(listen_socket.as_fd())
-        } else {
-            None
+        let can_accept = !shutting_down && active_workers.len() < opts.max_workers;
+        let accept_state = AcceptState::new(can_accept, &backoff, now);
+        let timeout = compute_poll_timeout(&active_workers, shutdown_deadline, accept_state, now);
+        // Omit `listen_fd` from `poll()` while saturated (`active_workers.len() >= max_workers`) or
+        // backing off, to avoid level-triggered POLLIN busy-spin and apply clean kernel
+        // listen-backlog pressure.
+        let poll_listen_fd = match accept_state {
+            AcceptState::Accepting => Some(listen_socket.as_fd()),
+            AcceptState::PausedUntil(_) | AcceptState::Stopped => None,
         };
 
         stats.poll_iterations += 1;
@@ -402,16 +552,30 @@ pub fn run_supervisor(
                             handler.handle_connection(cfd)
                         });
                         match forked {
-                            Ok(pid) => active_workers.push(ActiveWorker {
-                                pid,
-                                deadline: deadline_after(Instant::now(), opts.worker_timeout),
-                                killed: false,
-                            }),
-                            Err(_) => break,
+                            Ok(pid) => {
+                                backoff.reset();
+                                active_workers.push(ActiveWorker {
+                                    pid,
+                                    deadline: deadline_after(Instant::now(), opts.worker_timeout),
+                                    killed: false,
+                                });
+                            }
+                            Err(e) => {
+                                let now = Instant::now();
+                                backoff.record_failure(now);
+                                log_failure(&mut log_limiter, now, "start a worker", e);
+                                break;
+                            }
                         }
                     }
-                    Err(Errno::AGAIN | Errno::CONNABORTED | Errno::PROTO) => break,
+                    Err(Errno::AGAIN) => break,
                     Err(Errno::INTR) => continue,
+                    Err(e) if is_recoverable_accept_error(e) => {
+                        let now = Instant::now();
+                        backoff.record_failure(now);
+                        log_failure(&mut log_limiter, now, "accept a connection", e);
+                        break;
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -442,7 +606,7 @@ mod tests {
         let dummy_pid = rustix::process::getpid();
 
         // No active workers -> infinite wait (None).
-        assert!(compute_poll_timeout(&[], None, now).is_none());
+        assert!(compute_poll_timeout(&[], None, AcceptState::Accepting, now).is_none());
 
         // Only killed workers -> None (waiting purely for SIGCHLD on signalfd).
         let killed_only = [ActiveWorker {
@@ -450,7 +614,7 @@ mod tests {
             deadline: now + Duration::from_millis(50),
             killed: true,
         }];
-        assert!(compute_poll_timeout(&killed_only, None, now).is_none());
+        assert!(compute_poll_timeout(&killed_only, None, AcceptState::Stopped, now).is_none());
 
         // Picks earliest live worker deadline.
         let workers = [
@@ -465,14 +629,194 @@ mod tests {
                 killed: false,
             },
         ];
-        let ts = compute_poll_timeout(&workers, None, now).unwrap();
+        let ts = compute_poll_timeout(&workers, None, AcceptState::Accepting, now).unwrap();
         assert_eq!(ts.tv_sec, 0);
         assert_eq!(ts.tv_nsec, 250_000_000);
 
         // Shutdown grace earlier than worker deadline wins.
-        let ts_sd =
-            compute_poll_timeout(&workers, Some(now + Duration::from_millis(50)), now).unwrap();
+        let ts_sd = compute_poll_timeout(
+            &workers,
+            Some(now + Duration::from_millis(50)),
+            AcceptState::Stopped,
+            now,
+        )
+        .unwrap();
         assert_eq!(ts_sd.tv_sec, 0);
         assert_eq!(ts_sd.tv_nsec, 50_000_000);
+    }
+
+    #[test]
+    fn compute_poll_timeout_wakes_up_when_accept_pause_ends() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let worker = |deadline, killed| ActiveWorker {
+            pid: rustix::process::getpid(),
+            deadline,
+            killed,
+        };
+        let timeout = |workers: &[ActiveWorker], shutdown_deadline, accept_state| {
+            compute_poll_timeout(workers, shutdown_deadline, accept_state, now)
+                .map(|ts| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+        };
+        let paused = AcceptState::PausedUntil(now + ms(20));
+
+        assert_eq!(timeout(&[], None, paused), Some(ms(20)));
+        assert_eq!(timeout(&[worker(now, true)], None, paused), Some(ms(20)));
+        assert_eq!(
+            timeout(&[worker(now + ms(30), false)], None, paused),
+            Some(ms(20))
+        );
+        assert_eq!(
+            timeout(&[worker(now + ms(10), false)], None, paused),
+            Some(ms(10))
+        );
+        // Less than a millisecond is not rounded to a zero timeout.
+        let short = AcceptState::PausedUntil(now + Duration::from_nanos(1));
+        assert_eq!(timeout(&[], None, short), Some(Duration::from_nanos(1)));
+        for state in [AcceptState::Accepting, AcceptState::Stopped] {
+            assert_eq!(timeout(&[], None, state), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn accept_state_depends_on_capacity_and_active_backoff() {
+        let now = Instant::now();
+        let mut backoff = AcceptBackoff::new();
+        assert_eq!(
+            AcceptState::new(true, &backoff, now),
+            AcceptState::Accepting
+        );
+
+        backoff.record_failure(now);
+        let retry_at = now + INITIAL_ACCEPT_BACKOFF;
+        assert_eq!(
+            AcceptState::new(true, &backoff, now),
+            AcceptState::PausedUntil(retry_at)
+        );
+        assert_eq!(
+            AcceptState::new(true, &backoff, retry_at),
+            AcceptState::Accepting
+        );
+        // Shutting down or at capacity: the end of a pause is no reason to wake up.
+        assert_eq!(AcceptState::new(false, &backoff, now), AcceptState::Stopped);
+    }
+
+    #[test]
+    fn accept_backoff_doubles_up_to_the_maximum_until_reset() {
+        let start = Instant::now();
+        let mut backoff = AcceptBackoff::new();
+        assert_eq!(backoff.active_until(start), None);
+
+        let mut now = start;
+        for delay_ms in [10, 20, 40, 80, 160, 320, 500, 500] {
+            backoff.record_failure(now);
+            let retry_at = now + Duration::from_millis(delay_ms);
+            assert_eq!(backoff.active_until(now), Some(retry_at), "{delay_ms} ms");
+            let just_before = retry_at - Duration::from_nanos(1);
+            assert_eq!(backoff.active_until(just_before), Some(retry_at));
+            assert_eq!(backoff.active_until(retry_at), None);
+            // The next failure comes long after the pause, which must not shorten the next one.
+            now = retry_at + Duration::from_secs(60);
+        }
+
+        backoff.record_failure(now);
+        backoff.reset();
+        assert_eq!(backoff.active_until(now), None);
+        backoff.record_failure(now);
+        assert_eq!(
+            backoff.active_until(now),
+            Some(now + INITIAL_ACCEPT_BACKOFF)
+        );
+    }
+
+    #[test]
+    fn is_recoverable_accept_error_excludes_broken_listeners() {
+        for err in [
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOMEM,
+            Errno::NOBUFS,
+            Errno::CONNRESET,
+            Errno::CONNABORTED,
+            Errno::PROTO,
+            Errno::PERM,
+        ] {
+            assert!(is_recoverable_accept_error(err), "{err:?}");
+        }
+        for err in [
+            Errno::BADF,
+            Errno::INVAL,
+            Errno::NOTSOCK,
+            Errno::OPNOTSUPP,
+            Errno::FAULT,
+        ] {
+            assert!(!is_recoverable_accept_error(err), "{err:?}");
+        }
+    }
+
+    /// Uses up all tokens of `limiter` at `now`.
+    fn drain_burst(limiter: &mut LogRateLimiter, now: Instant) {
+        for i in 0..16 {
+            assert_eq!(limiter.allow(now), Some(0), "message {i}");
+        }
+        assert_eq!(limiter.allow(now), None);
+    }
+
+    #[test]
+    fn log_rate_limiter_allows_burst_then_one_message_per_second() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut limiter = LogRateLimiter::new(start);
+        drain_burst(&mut limiter, start);
+
+        assert_eq!(limiter.allow(at(999)), None);
+        // Reports the two dropped messages once.
+        assert_eq!(limiter.allow(at(1000)), Some(2));
+        assert_eq!(limiter.allow(at(1000)), None);
+        // The 700 ms left over at 2700 ms count towards the token at 3000 ms.
+        assert_eq!(limiter.allow(at(2700)), Some(1));
+        assert_eq!(limiter.allow(at(2999)), None);
+        assert_eq!(limiter.allow(at(3000)), Some(1));
+        // Several seconds add several tokens.
+        assert_eq!(limiter.allow(at(5000)), Some(0));
+        assert_eq!(limiter.allow(at(5000)), Some(0));
+        assert_eq!(limiter.allow(at(5000)), None);
+    }
+
+    #[test]
+    fn log_rate_limiter_never_saves_up_more_than_one_burst() {
+        let start = Instant::now();
+        let mut limiter = LogRateLimiter::new(start);
+        // Time spent with a full bucket must not count towards the next token.
+        let first = start + Duration::from_millis(900);
+        drain_burst(&mut limiter, first);
+        assert_eq!(limiter.allow(start + Duration::from_millis(1100)), None);
+
+        // The two dropped messages are reported after a long quiet period, then a burst is left.
+        let later = start + Duration::from_secs(3600);
+        assert_eq!(limiter.allow(later), Some(2));
+        for i in 1..16 {
+            assert_eq!(limiter.allow(later), Some(0), "message {i}");
+        }
+        assert_eq!(limiter.allow(later), None);
+
+        // An earlier time neither panics nor adds tokens.
+        assert_eq!(limiter.allow(start), None);
+        assert_eq!(limiter.allow(later + Duration::from_secs(1)), Some(2));
+    }
+
+    #[test]
+    fn failure_log_line_mentions_suppressed_messages_only_if_there_are_any() {
+        let err = Errno::MFILE;
+        assert_eq!(
+            format_failure_log_line("accept a connection", err, 0),
+            format!("idmap-overlayd: failed to accept a connection: {err}\n")
+        );
+        assert_eq!(
+            format_failure_log_line("start a worker", err, 3),
+            format!(
+                "idmap-overlayd: failed to start a worker: {err} (3 earlier messages suppressed)\n"
+            )
+        );
     }
 }
