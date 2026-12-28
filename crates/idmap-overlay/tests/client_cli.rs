@@ -409,7 +409,7 @@ fn client_binary_fails_locally_on_broken_symlink_and_non_directory_before_connec
         "expected local canonicalize error before connect, got: {stderr_broken}"
     );
 
-    // Non-directory (regular file) fails at local open_dir_opath(), never attempting connect().
+    // Non-directory (regular file) fails at local open(), never attempting connect().
     let file = tmp.path().join("not_a_dir");
     fs::write(&file, b"plain-file").unwrap();
     let out_file = Command::new(CLIENT_BIN)
@@ -424,7 +424,7 @@ fn client_binary_fails_locally_on_broken_symlink_and_non_directory_before_connec
     assert_eq!(out_file.status.code(), Some(1));
     let stderr_file = String::from_utf8_lossy(&out_file.stderr);
     assert!(
-        stderr_file.contains("open lowerdir[0]"),
-        "expected local open_dir_opath error before connect, got: {stderr_file}"
+        stderr_file.contains("failed to open lowerdir"),
+        "expected local open error before connect, got: {stderr_file}"
     );
 }

@@ -1,11 +1,12 @@
 //! Daemon IPC path for idmapped mounts (`MappingMode::Idmapped`): canonicalizes Podman
-//! `l/<SHORTID>` symlinks, opens layer directories with `O_PATH | O_DIRECTORY | O_NOFOLLOW |
-//! O_CLOEXEC`, exchanges `MountRequestWire` / `MountResponseWire` over `AF_UNIX` `SOCK_SEQPACKET`,
-//! and attaches the returned `ovl_mntfd` via `move_mount`.
+//! `l/<SHORTID>` symlinks, opens layer directories with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+//! (plus `O_RDONLY` for lower layers, which it normalizes first, and `O_PATH` for the others),
+//! exchanges `MountRequestWire` / `MountResponseWire` over `AF_UNIX` `SOCK_SEQPACKET`, and attaches
+//! the returned `ovl_mntfd` via `move_mount`.
 
 use std::fs;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use idmap_overlay_core::options::{IdmapSpec, OverlayMountSpec};
 use idmap_overlay_core::proto::{
@@ -19,20 +20,19 @@ use crate::sys::mount::{MoveMountFlags, move_mount};
 use crate::sys::openat2::open_dir_opath;
 use crate::sys::sock::{recv_with_fds, send_with_fds, set_socket_timeouts};
 
-fn canonicalize_and_open_dir(path: &Path, label: &str) -> Result<(PathBuf, OwnedFd), ClientError> {
+fn canonicalize_and_open_dir(path: &Path, label: &str) -> Result<OwnedFd, ClientError> {
     let canon = fs::canonicalize(path).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to canonicalize {label} '{}': {e}",
             path.display()
         ))
     })?;
-    let fd = open_dir_opath(&canon).map_err(|e| {
+    open_dir_opath(&canon).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to open {label} directory '{}': {e}",
             canon.display()
         ))
-    })?;
-    Ok((canon, fd))
+    })
 }
 
 /// Opens all layer directories, sends the validated `MountRequestWire` + `SCM_RIGHTS` FDs to
@@ -50,11 +50,11 @@ pub(crate) fn request_mount_fd(
     };
     let mut layer_fds: Vec<OwnedFd> = Vec::with_capacity(spec.lowers().len() + extra);
 
-    for (idx, lower) in spec.lowers().iter().enumerate() {
-        let (canon, fd) = canonicalize_and_open_dir(lower, &format!("lowerdir[{idx}]"))?;
+    for lower in spec.lowers() {
         // Normalize AUFS `.wh.*` whiteouts on lower layers inside the caller's namespace before
-        // handing FDs to `idmap-overlayd` (never normalize upperdir or workdir).
-        whiteout::normalize_lower_whiteouts(&canon)?;
+        // handing FDs to `idmap-overlayd` (never normalize upperdir or workdir). Send the same FD,
+        // so that the daemon mounts the directory that was normalized.
+        let (_, fd) = whiteout::normalize_lower_whiteouts(lower)?;
         layer_fds.push(fd);
     }
 
@@ -66,8 +66,8 @@ pub(crate) fn request_mount_fd(
             volatile,
             ..
         } => {
-            layer_fds.push(canonicalize_and_open_dir(upper, "upperdir")?.1);
-            layer_fds.push(canonicalize_and_open_dir(work, "workdir")?.1);
+            layer_fds.push(canonicalize_and_open_dir(upper, "upperdir")?);
+            layer_fds.push(canonicalize_and_open_dir(work, "workdir")?);
             WireOverlayMode::ReadWrite {
                 volatile: *volatile,
             }
@@ -176,7 +176,7 @@ mod tests {
     };
     use idmap_overlay_core::options::{MAX_LOWERS, NonEmptyVec};
     use idmap_overlay_core::proto::MAX_REQUEST_WIRE_BYTES;
-    use rustix::fs::fstat;
+    use rustix::fs::{OFlags, fcntl_getfl, fstat};
     use rustix::io::Errno;
     use rustix::net::{accept_with, bind, listen};
     use rustix::pipe::{PipeFlags, pipe_with};
@@ -259,6 +259,12 @@ mod tests {
                 })
                 .collect();
             assert_eq!(received_ids, expected_ids);
+            // Lower layers arrive on the `O_RDONLY` FDs that were used to normalize them.
+            let is_opath: Vec<bool> = fds
+                .iter()
+                .map(|fd| fcntl_getfl(fd).unwrap().contains(OFlags::PATH))
+                .collect();
+            assert_eq!(is_opath, [false, false, true, true]);
 
             // Send back a recognizable pipe read FD as mock `ovl_mntfd`.
             let (r, w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
@@ -308,17 +314,33 @@ mod tests {
             "expected local canonicalize error, got: {err}"
         );
 
-        // Regular file fails at open_dir_opath (ENOTDIR) before connect().
+        // Regular file fails at open (ENOTDIR) before connect().
         let file = tmp.path().join("regular_file");
         fs::write(&file, b"hello").unwrap();
         let spec_file = OverlayMountSpec::ReadOnly {
-            lowers: NonEmptyVec::singleton(file),
+            lowers: NonEmptyVec::singleton(file.clone()),
         };
         let err = request_mount_fd(&spec_file, &idmaps, &cfg).unwrap_err();
         assert_eq!(err.exit_code(), 1);
         assert!(
-            err.to_string().contains("open lowerdir[0]"),
-            "expected local open_dir_opath error, got: {err}"
+            err.to_string().contains("failed to open lowerdir"),
+            "expected local open error, got: {err}"
+        );
+
+        // The same applies to upperdir.
+        let layer = tmp.path().join("layer");
+        fs::create_dir(&layer).unwrap();
+        let spec_upper = OverlayMountSpec::ReadWrite {
+            lowers: NonEmptyVec::singleton(layer.clone()),
+            upper: file,
+            work: layer,
+            volatile: false,
+        };
+        let err = request_mount_fd(&spec_upper, &idmaps, &cfg).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.to_string().contains("failed to open upperdir"),
+            "expected local open error, got: {err}"
         );
     }
 

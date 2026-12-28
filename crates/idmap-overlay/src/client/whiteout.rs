@@ -16,7 +16,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -272,7 +272,10 @@ fn compute_max_dfs_depth(soft_nofile: Option<u64>) -> usize {
 /// `RLIMIT_NOFILE` is below 1024). Also fails if another process holds the lock for more than 5
 /// seconds. If the parent directory cannot hold a marker, the layer is still normalized, but every
 /// mount takes the slow path.
-pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
+///
+/// Returns the canonical path of the layer root and the `O_RDONLY` descriptor that was used to
+/// normalize it, which no longer holds the lock.
+pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(PathBuf, OwnedFd), ClientError> {
     let max_depth = compute_max_dfs_depth(getrlimit(Resource::Nofile).current);
     normalize_lower_whiteouts_with_max_depth(lower_path, max_depth)
 }
@@ -282,7 +285,7 @@ pub fn normalize_lower_whiteouts(lower_path: &Path) -> Result<(), ClientError> {
 fn normalize_lower_whiteouts_with_max_depth(
     lower_path: &Path,
     max_depth: usize,
-) -> Result<(), ClientError> {
+) -> Result<(PathBuf, OwnedFd), ClientError> {
     let canon = fs::canonicalize(lower_path).map_err(|e| {
         ClientError::Runtime(format!(
             "failed to canonicalize lowerdir '{}' for whiteout normalization: {e}",
@@ -296,8 +299,20 @@ fn normalize_lower_whiteouts_with_max_depth(
             canon.display()
         ))
     })?;
-    let is_normalized = || match &parent_marker {
-        Some(marker) => marker.is_valid(root_fd.as_fd()).map_err(|e| {
+    normalize_layer_root(&canon, root_fd.as_fd(), parent_marker.as_ref(), max_depth)?;
+    Ok((canon, root_fd))
+}
+
+/// Normalizes the layer root `root_fd`, opened from the canonical path `canon`, unless
+/// `parent_marker` says that it already is. Releases the lock before returning.
+fn normalize_layer_root(
+    canon: &Path,
+    root_fd: BorrowedFd<'_>,
+    parent_marker: Option<&ParentMarker>,
+    max_depth: usize,
+) -> Result<(), ClientError> {
+    let is_normalized = || match parent_marker {
+        Some(marker) => marker.is_valid(root_fd).map_err(|e| {
             ClientError::Runtime(format!(
                 "failed to read the whiteout marker of lowerdir '{}': {e}",
                 canon.display()
@@ -312,14 +327,13 @@ fn normalize_lower_whiteouts_with_max_depth(
     }
 
     // Slow path: serialize per-layer normalization across concurrent mounts.
-    let _lock =
-        FlockGuard::lock_exclusive_bounded(root_fd.as_fd(), LOCK_TIMEOUT, LOCK_POLL_INTERVAL)
-            .map_err(|e| {
-                ClientError::Runtime(format!(
-                    "flock(LOCK_EX) on lowerdir '{}' failed: {e}",
-                    canon.display()
-                ))
-            })?;
+    let _lock = FlockGuard::lock_exclusive_bounded(root_fd, LOCK_TIMEOUT, LOCK_POLL_INTERVAL)
+        .map_err(|e| {
+            ClientError::Runtime(format!(
+                "flock(LOCK_EX) on lowerdir '{}' failed: {e}",
+                canon.display()
+            ))
+        })?;
 
     // Double-check under exclusive lock in case a peer just finished normalizing.
     if is_normalized()? {
@@ -329,7 +343,7 @@ fn normalize_lower_whiteouts_with_max_depth(
     let mut dirent_buf: Vec<u8> = Vec::with_capacity(INITIAL_DIRENT_BUF_CAP);
 
     // Iterative DFS holding at most `O(tree depth)` open directory FDs at once (never `O(breadth)`).
-    let mut root_pending = process_dir(root_fd.as_fd(), &mut dirent_buf)?;
+    let mut root_pending = process_dir(root_fd, &mut dirent_buf)?;
 
     let mut stack: Vec<DirFrame> = Vec::new();
     loop {
@@ -337,7 +351,7 @@ fn normalize_lower_whiteouts_with_max_depth(
         let child_depth = stack.len() + 1;
         let (parent_fd, pending_subdirs) = match stack.last_mut() {
             Some(top) => (top.fd.as_fd(), &mut top.pending_subdirs),
-            None => (root_fd.as_fd(), &mut root_pending),
+            None => (root_fd, &mut root_pending),
         };
         let Some(name) = pending_subdirs.pop() else {
             if stack.pop().is_none() {
@@ -366,10 +380,10 @@ fn normalize_lower_whiteouts_with_max_depth(
 
     // Best effort, because nothing trusts this xattr. It may change the `ctime` of the layer root,
     // so it must happen before stamping.
-    let _ = fremovexattr(&root_fd, LEGACY_WHITEOUT_MARKER_XATTR);
+    let _ = fremovexattr(root_fd, LEGACY_WHITEOUT_MARKER_XATTR);
 
-    if let Some(marker) = &parent_marker {
-        marker.stamp(root_fd.as_fd()).map_err(|e| {
+    if let Some(marker) = parent_marker {
+        marker.stamp(root_fd).map_err(|e| {
             ClientError::Runtime(format!(
                 "failed to stamp the whiteout marker of lowerdir '{}': {e}",
                 canon.display()
@@ -577,7 +591,6 @@ fn process_dir(
 mod tests {
     use std::fs::{self, File};
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::time::UNIX_EPOCH;
 
@@ -1217,6 +1230,34 @@ mod tests {
         for path in ["/", "/proc"] {
             let (_, marker) = open_layer_root(Path::new(path)).unwrap();
             assert!(marker.is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn returns_canonical_path_and_unlocked_fd_of_the_layer_root() {
+        let tmp = TempDir::new().unwrap();
+        let layer = tmp.path().join("layer/diff");
+        let link = tmp.path().join("l/SHORTID");
+        fs::create_dir_all(&layer).unwrap();
+        fs::create_dir(tmp.path().join("l")).unwrap();
+        symlink("../layer/diff", &link).unwrap();
+        let canon = fs::canonicalize(&layer).unwrap();
+        let want = lstat(&layer).unwrap();
+
+        // The first call takes the slow path and stamps the marker. The others take the fast path.
+        for (case, path) in [("slow", &layer), ("fast", &layer), ("symlink", &link)] {
+            assert_eq!(read_parent_marker(&layer).is_none(), case == "slow");
+            let (path, fd) = normalize_lower_whiteouts(path).unwrap();
+
+            assert_eq!(path, canon, "{case}");
+            let st = fstat(&fd).unwrap();
+            assert_eq!((st.st_dev, st.st_ino), (want.st_dev, want.st_ino), "{case}");
+            let other = File::open(&layer).unwrap();
+            assert_eq!(
+                flock(&other, FlockOperation::NonBlockingLockExclusive),
+                Ok(()),
+                "{case}"
+            );
         }
     }
 
