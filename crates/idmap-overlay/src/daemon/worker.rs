@@ -24,8 +24,8 @@ use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
 use rustix::io::Errno;
 
 use crate::backend::{LayerConfigBackend, WorkerPauseCreds};
-use crate::daemon::AllowRoot;
 use crate::daemon::supervisor::WorkerHandler;
+use crate::daemon::{AllowRoot, SUID_DUMPABLE_PATH, check_suid_dumpable_at};
 use crate::sys::mount::{AtFlags, MountAttrIdmap, OpenTreeFlags, mount_setattr_idmap, open_tree};
 use crate::sys::ns::{create_mapping_userns, lookup_username_by_uid, set_dumpable};
 use crate::sys::openat2::{is_unlinked_or_deleted, openat2_dir_beneath, readlink_proc_fd};
@@ -324,7 +324,11 @@ fn validate_and_prepare_layers(
 }
 
 impl<B: LayerConfigBackend> MountWorker<B> {
-    fn process_request(&mut self, cfd: &OwnedFd) -> Result<OwnedFd, WorkerOutcome> {
+    fn process_request(
+        &mut self,
+        cfd: &OwnedFd,
+        suid_dumpable_path: &Path,
+    ) -> Result<OwnedFd, WorkerOutcome> {
         // Keep unprivileged processes from tracing this worker while it handles untrusted input.
         set_dumpable(false)
             .map_err(|e| WorkerOutcome::err(e, format!("prctl(PR_SET_DUMPABLE, 0) failed: {e}")))?;
@@ -353,6 +357,11 @@ impl<B: LayerConfigBackend> MountWorker<B> {
                 ),
             ));
         }
+
+        // The sysctl may have changed since startup. Check it only after receiving the request:
+        // closing the socket with that data unread would reset the connection and lose the reply.
+        check_suid_dumpable_at(suid_dumpable_path)
+            .map_err(|e| WorkerOutcome::err(Errno::PERM, format!("refusing request: {e}")))?;
 
         // 3. Authenticate peer via SO_PEERCRED + SO_PEERPIDFD (race-free against PID reuse).
         let peer = authenticate_peer(cfd)?;
@@ -490,7 +499,17 @@ fn build_validated_layers(
 
 impl<B: LayerConfigBackend> WorkerHandler for MountWorker<B> {
     fn handle_connection(&mut self, client_fd: OwnedFd) -> i32 {
-        match self.process_request(&client_fd) {
+        self.handle_connection_with_suid_dumpable(client_fd, Path::new(SUID_DUMPABLE_PATH))
+    }
+}
+
+impl<B: LayerConfigBackend> MountWorker<B> {
+    fn handle_connection_with_suid_dumpable(
+        &mut self,
+        client_fd: OwnedFd,
+        suid_dumpable_path: &Path,
+    ) -> i32 {
+        match self.process_request(&client_fd, suid_dumpable_path) {
             Ok(ovl_mntfd) => {
                 let Ok(frame) = MountResponseWire::Ok.encode() else {
                     return 1;
@@ -531,7 +550,29 @@ mod tests {
 
     use super::*;
 
-    const ENV_WORKER_REJECTS_MALFORMED: &str = "IDMAP_OVERLAY_TEST_WORKER_REJECTS_MALFORMED";
+    const ENV_ISOLATED_HELPER: &str = "IDMAP_OVERLAY_TEST_WORKER_ISOLATED_HELPER";
+
+    /// Runs the `#[ignore]`d test `helper` of this module in a process of its own.
+    ///
+    /// Handling a connection makes the whole process non-dumpable, which hides `/proc/self` files
+    /// from other tests. A helper must return early unless [`in_isolated_process`] is true.
+    fn run_isolated(helper: &str) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("daemon::worker::tests::{helper}")])
+            .args(["--ignored", "--test-threads=1"])
+            .env(ENV_ISOLATED_HELPER, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{helper} failed: {stdout}"
+        );
+    }
+
+    fn in_isolated_process() -> bool {
+        std::env::var_os(ENV_ISOLATED_HELPER).is_some()
+    }
 
     struct DummyBackend;
 
@@ -559,29 +600,13 @@ mod tests {
 
     #[test]
     fn worker_rejects_malformed_wire_frame_and_mismatched_fd_count_with_structured_err() {
-        // `handle_connection` makes its whole process non-dumpable, which hides `/proc/self` files
-        // from other tests, so run it in a process of its own.
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "daemon::worker::tests::worker_rejects_malformed_requests_helper",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env(ENV_WORKER_REJECTS_MALFORMED, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "worker helper process failed: {stdout}"
-        );
+        run_isolated("worker_rejects_malformed_requests_helper");
     }
 
     #[test]
     #[ignore = "invoked as isolated subprocess by worker_rejects_malformed_wire_frame_and_mismatched_fd_count_with_structured_err"]
     fn worker_rejects_malformed_requests_helper() {
-        if std::env::var_os(ENV_WORKER_REJECTS_MALFORMED).is_none() {
+        if !in_isolated_process() {
             return;
         }
 
@@ -642,6 +667,72 @@ mod tests {
         drop(client3);
         let mut worker3 = dummy_worker();
         assert_eq!(worker3.handle_connection(server3), 0);
+    }
+
+    #[test]
+    fn worker_refuses_queued_request_when_suid_dumpable_is_not_known_safe() {
+        run_isolated("worker_refuses_unsafe_suid_dumpable_helper");
+    }
+
+    #[test]
+    #[ignore = "invoked as isolated subprocess by worker_refuses_queued_request_when_suid_dumpable_is_not_known_safe"]
+    fn worker_refuses_unsafe_suid_dumpable_helper() {
+        if !in_isolated_process() {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("suid_dumpable");
+        let layer_fd = open_dir_opath(tmp.path()).unwrap();
+        // Returns the worker's reply to a complete request that was queued before it started.
+        let reply = || {
+            let (client, server) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            send_with_fds(&client, &read_only_request(1).encode(), &[layer_fd.as_fd()]).unwrap();
+            assert_eq!(
+                dummy_worker().handle_connection_with_suid_dumpable(server, &path),
+                1
+            );
+            let (resp, fds) = recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap();
+            assert!(fds.is_empty());
+            // An unread request would have caused `ECONNRESET` instead.
+            assert_eq!(
+                recv_with_fds(&client, MAX_RESPONSE_WIRE_BYTES, 1).unwrap_err(),
+                SockRecvError::PeerClosed
+            );
+            match MountResponseWire::decode(&resp).unwrap() {
+                MountResponseWire::Err { errno, message } => (errno, message),
+                MountResponseWire::Ok => panic!("expected an error reply"),
+            }
+        };
+
+        for (content, want) in [
+            (None, "failed to read"),
+            (Some("1\n"), "fs.suid_dumpable is 1"),
+            (Some("bad\n"), "fs.suid_dumpable is not a recognized mode"),
+        ] {
+            if let Some(content) = content {
+                fs::write(&path, content).unwrap();
+            }
+            let (errno, message) = reply();
+            assert_eq!(errno, Errno::PERM.raw_os_error(), "got: {message}");
+            assert!(
+                message.starts_with(&format!("refusing request: {want}")),
+                "got: {message}"
+            );
+        }
+
+        // Safe modes get past the check, so the request fails later for an unrelated reason.
+        for content in ["0\n", "2\n"] {
+            fs::write(&path, content).unwrap();
+            let (_, message) = reply();
+            assert!(!message.starts_with("refusing request"), "got: {message}");
+        }
     }
 
     #[test]

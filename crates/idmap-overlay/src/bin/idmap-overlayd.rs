@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 
 use idmap_overlay::backend::priv_mount_612::PrivMount612;
@@ -11,7 +12,8 @@ use idmap_overlay::daemon::worker::MountWorker;
 use idmap_overlay::daemon::{
     DEFAULT_IO_TIMEOUT_MS, DEFAULT_MAX_WORKERS, DEFAULT_PRIV_MP, DEFAULT_SHUTDOWN_GRACE,
     DEFAULT_SOCKET_MODE, DEFAULT_SUBGID_PATH, DEFAULT_SUBUID_PATH, DEFAULT_WORKER_TIMEOUT_MS,
-    DaemonCommand, DaemonConfig, open_allow_roots, validate_and_canonicalize_priv_mp,
+    DaemonCommand, DaemonConfig, SUID_DUMPABLE_PATH, check_suid_dumpable_at, open_allow_roots,
+    validate_and_canonicalize_priv_mp,
 };
 use idmap_overlay::sys::systemd::take_systemd_listener_fd;
 
@@ -52,6 +54,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if let Err(err) = check_suid_dumpable_at(Path::new(SUID_DUMPABLE_PATH)) {
+        eprintln!("idmap-overlayd: {err}");
+        return ExitCode::from(2);
+    }
 
     let priv_mp = match validate_and_canonicalize_priv_mp(&cfg.priv_mp) {
         Ok(p) => p,

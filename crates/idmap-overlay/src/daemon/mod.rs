@@ -7,17 +7,22 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use idmap_overlay_core::suid_dumpable::{SuidDumpableError, validate_suid_dumpable};
 use rustix::fs::{FileType, fstat};
 
 use crate::sys::openat2::open_dir_opath;
 
 pub mod supervisor;
 pub mod worker;
+
+/// Sysctl file holding `fs.suid_dumpable`, checked at startup and again for every request.
+pub const SUID_DUMPABLE_PATH: &str = "/proc/sys/fs/suid_dumpable";
 
 /// Default private mountpoint directory (`--priv-mp`).
 pub const DEFAULT_PRIV_MP: &str = "/run/idmap-overlayd/mp";
@@ -334,12 +339,15 @@ pub struct AllowRoot {
     pub fd: OwnedFd,
 }
 
-/// Error returned while validating startup filesystem resources (`--allow-root`, `--priv-mp`).
+/// Error returned while validating startup filesystem resources (`--allow-root`, `--priv-mp`) or
+/// the host's `fs.suid_dumpable` setting.
 #[derive(Debug)]
 pub enum StartupError {
     MissingAllowRoot,
     InvalidAllowRoot { path: PathBuf, reason: String },
     InvalidPrivMp { path: PathBuf, reason: String },
+    UnreadableSuidDumpable { path: PathBuf, source: io::Error },
+    UnsafeSuidDumpable(SuidDumpableError),
 }
 
 impl fmt::Display for StartupError {
@@ -354,6 +362,10 @@ impl fmt::Display for StartupError {
             Self::InvalidPrivMp { path, reason } => {
                 write!(f, "invalid --priv-mp '{}': {reason}", path.display())
             }
+            Self::UnreadableSuidDumpable { path, source } => {
+                write!(f, "failed to read '{}': {source}", path.display())
+            }
+            Self::UnsafeSuidDumpable(err) => write!(f, "{err}"),
         }
     }
 }
@@ -435,6 +447,19 @@ pub fn validate_and_canonicalize_priv_mp(priv_mp: &Path) -> Result<PathBuf, Star
     }
 
     Ok(canon)
+}
+
+/// Checks that the `fs.suid_dumpable` sysctl file at `path` holds a safe mode (`0` or `2`).
+///
+/// In mode `1`, a worker becomes traceable each time it changes credentials, until it clears its
+/// dumpable flag again. Fails closed if the file cannot be read or holds anything unexpected.
+pub fn check_suid_dumpable_at(path: &Path) -> Result<(), StartupError> {
+    let content =
+        fs::read_to_string(path).map_err(|source| StartupError::UnreadableSuidDumpable {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    validate_suid_dumpable(&content).map_err(StartupError::UnsafeSuidDumpable)
 }
 
 #[cfg(test)]
@@ -667,5 +692,42 @@ mod tests {
         fs::set_permissions(&mp, fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(validate_and_canonicalize_priv_mp(&file_not_dir).is_err());
+    }
+
+    #[test]
+    fn check_suid_dumpable_at_accepts_safe_modes_and_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("suid_dumpable");
+        let check = |content: &[u8]| {
+            fs::write(&path, content).unwrap();
+            check_suid_dumpable_at(&path)
+        };
+
+        assert!(check(b"0\n").is_ok());
+        assert!(check(b"2\n").is_ok());
+        assert!(matches!(
+            check(b"1\n"),
+            Err(StartupError::UnsafeSuidDumpable(
+                SuidDumpableError::InsecureMode
+            ))
+        ));
+        assert!(matches!(
+            check(b"bad\n"),
+            Err(StartupError::UnsafeSuidDumpable(
+                SuidDumpableError::Malformed
+            ))
+        ));
+        assert!(matches!(
+            check(b"0\xff\n"),
+            Err(StartupError::UnreadableSuidDumpable { source, .. })
+                if source.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let missing = tmp.path().join("missing");
+        assert!(matches!(
+            check_suid_dumpable_at(&missing),
+            Err(StartupError::UnreadableSuidDumpable { path, source })
+                if path == missing && source.kind() == io::ErrorKind::NotFound
+        ));
     }
 }
