@@ -8,11 +8,12 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use idmap_overlay_core::mount_policy::{MountPolicyError, is_allowed_fs_magic};
 use idmap_overlay_core::path_policy::parse_clean_abs_components;
 use idmap_overlay_core::suid_dumpable::{SuidDumpableError, validate_suid_dumpable};
 use rustix::fs::{FileType, fstat};
@@ -22,6 +23,7 @@ use rustix::process::geteuid;
 use crate::sys::openat2::{
     OverflowUidPolicy, open_dir_opath, readlink_proc_fd, validate_safe_dir_chain,
 };
+use crate::sys::statmount::{statmount, statx_mnt_id_unique};
 
 pub mod supervisor;
 pub mod worker;
@@ -444,8 +446,22 @@ fn check_opened_path(resolved: &Path, canon: &Path) -> Result<(), String> {
 /// Canonicalizes each configured `--allow-root`, verifies it is a live directory, deduplicates
 /// identical canonical paths, and opens an `O_PATH | O_DIRECTORY | O_CLOEXEC` anchor FD for each.
 ///
-/// The canonical path must not be `/`, and must be accepted by [`parse_clean_abs_components`].
+/// The canonical path must not be `/`, and must be accepted by [`parse_clean_abs_components`]. The
+/// directory must be on a filesystem that [`is_allowed_fs_magic`] accepts. Workers check that again
+/// for every request, but an unsupported filesystem should already fail at startup.
 pub fn open_allow_roots(raw_roots: &[PathBuf]) -> Result<Vec<AllowRoot>, StartupError> {
+    open_allow_roots_with(raw_roots, |fd| {
+        let mount = statmount(statx_mnt_id_unique(fd)?, worker::SELF_MNT_NS_ID)?;
+        Ok(mount.sb_magic)
+    })
+}
+
+/// Implements [`open_allow_roots`] with an injected function that returns the superblock magic of
+/// the filesystem an FD is on.
+pub(crate) fn open_allow_roots_with(
+    raw_roots: &[PathBuf],
+    sb_magic_of: impl Fn(BorrowedFd<'_>) -> rustix::io::Result<u64>,
+) -> Result<Vec<AllowRoot>, StartupError> {
     if raw_roots.is_empty() {
         return Err(StartupError::MissingAllowRoot);
     }
@@ -464,6 +480,12 @@ pub fn open_allow_roots(raw_roots: &[PathBuf]) -> Result<Vec<AllowRoot>, Startup
         }
         let fd = open_dir_opath(&canon)
             .map_err(|e| invalid(&canon, format!("open O_PATH|O_DIRECTORY failed: {e}")))?;
+        let magic = sb_magic_of(fd.as_fd())
+            .map_err(|e| invalid(&canon, format!("cannot determine filesystem: {e}")))?;
+        if !is_allowed_fs_magic(magic) {
+            let err = MountPolicyError::DisallowedFilesystem { magic };
+            return Err(invalid(&canon, err.to_string()));
+        }
         let st = fstat(&fd).map_err(|e| invalid(&canon, format!("fstat failed: {e}")))?;
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
             return Err(invalid(&canon, "not a directory".to_owned()));
@@ -568,7 +590,11 @@ mod tests {
     use idmap_overlay_core::path_policy::PathPolicyError;
     use tempfile::TempDir;
 
+    use crate::sys::mount::fstatfs_magic;
+
     use super::*;
+
+    const EXT4_MAGIC: u64 = 0xEF53;
 
     #[test]
     fn parse_defaults_and_repeatable_allow_roots() {
@@ -808,13 +834,14 @@ mod tests {
         fs::write(&file_not_dir, b"x").unwrap();
 
         // Valid allow-root (including duplicate -> deduplicated).
-        let opened = open_allow_roots(&[root_a.clone(), root_a.join(".")]).unwrap();
+        let open = |roots: &[PathBuf]| open_allow_roots_with(roots, |_| Ok(EXT4_MAGIC));
+        let opened = open(&[root_a.clone(), root_a.join(".")]).unwrap();
         assert_eq!(opened.len(), 1);
         assert_eq!(opened[0].path, fs::canonicalize(&root_a).unwrap());
 
         // File and missing path rejected.
-        assert!(open_allow_roots(std::slice::from_ref(&file_not_dir)).is_err());
-        assert!(open_allow_roots(&[tmp.path().join("missing")]).is_err());
+        assert!(open(std::slice::from_ref(&file_not_dir)).is_err());
+        assert!(open(&[tmp.path().join("missing")]).is_err());
 
         // Ensure temp dir itself is traversable (TempDir defaults to 0700 on Linux).
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -877,7 +904,9 @@ mod tests {
 
     /// Opens `path` as `--allow-root`, which must fail, and returns the error.
     fn allow_root_error(path: &Path) -> StartupError {
-        open_allow_roots(&[path.to_path_buf()]).err().unwrap()
+        open_allow_roots_with(&[path.to_path_buf()], |_| Ok(EXT4_MAGIC))
+            .err()
+            .unwrap()
     }
 
     #[test]
@@ -928,6 +957,69 @@ mod tests {
                 allow_root_error(path).to_string(),
                 "invalid --allow-root \"/\": must not be the root directory"
             );
+        }
+    }
+
+    #[test]
+    fn allow_roots_must_all_be_on_allowed_filesystems() {
+        let tmp = TempDir::new().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let roots = ["a", "b"].map(|name| base.join(name));
+        for root in &roots {
+            make_dir(root, 0o755);
+        }
+        // Opens both roots, with `magic` as the result for the second one.
+        let open = |magic: rustix::io::Result<u64>| {
+            open_allow_roots_with(&roots, |fd| {
+                if readlink_proc_fd(fd)? == roots[1] {
+                    magic
+                } else {
+                    Ok(EXT4_MAGIC)
+                }
+            })
+        };
+
+        const XFS_MAGIC: u64 = 0x5846_5342;
+        let opened = open(Ok(XFS_MAGIC)).unwrap();
+        assert!(opened.iter().map(|root| &root.path).eq(&roots));
+
+        const FUSE_MAGIC: u64 = 0x6573_5546;
+        const AUTOFS_MAGIC: u64 = 0x0187;
+        for (magic, reason) in [
+            (
+                Ok(FUSE_MAGIC),
+                "filesystem is not allowed (magic 0x65735546)".to_owned(),
+            ),
+            (
+                Ok(AUTOFS_MAGIC),
+                "filesystem is not allowed (magic 0x187)".to_owned(),
+            ),
+            (
+                Err(Errno::NOSYS),
+                format!("cannot determine filesystem: {}", Errno::NOSYS),
+            ),
+        ] {
+            assert_eq!(
+                open(magic).err().unwrap().to_string(),
+                format!("invalid --allow-root {:?}: {reason}", roots[1])
+            );
+        }
+    }
+
+    #[test]
+    fn open_allow_roots_uses_the_real_filesystem() {
+        // The filesystem of `TMPDIR` may not be allowed, so derive the expected result from it.
+        let tmp = TempDir::new().unwrap();
+        let magic = fstatfs_magic(fs::File::open(tmp.path()).unwrap()).unwrap();
+        match open_allow_roots(&[tmp.path().to_path_buf()]) {
+            Ok(opened) => {
+                assert!(is_allowed_fs_magic(magic), "{magic:#x}");
+                assert_eq!(opened.len(), 1);
+            }
+            Err(err) => {
+                assert!(!is_allowed_fs_magic(magic), "{magic:#x}: {err}");
+                assert!(err.to_string().contains(&format!("{magic:#x}")), "{err}");
+            }
         }
     }
 

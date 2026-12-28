@@ -48,8 +48,8 @@ use crate::sys::sock::{
 };
 use crate::sys::statmount::{listmount_descendants, statmount, statx_mnt_id_unique};
 
-/// Mount namespace ID that stands for the worker's own mount namespace.
-const SELF_MNT_NS_ID: u64 = 0;
+/// Mount namespace ID that stands for the calling process's own mount namespace.
+pub(super) const SELF_MNT_NS_ID: u64 = 0;
 
 /// Flags for cloning the backing tree from its already verified directory FD.
 ///
@@ -1112,7 +1112,7 @@ mod tests {
     use rustix::process::{getgid, getuid};
     use tempfile::TempDir;
 
-    use crate::daemon::open_allow_roots;
+    use crate::daemon::open_allow_roots_with;
     use crate::sys::mount::MountAttrFlags;
     use crate::sys::openat2::open_dir_opath;
 
@@ -1813,6 +1813,11 @@ mod tests {
     const EXT4_MAGIC: u64 = 0xEF53;
     const FUSE_MAGIC: u64 = 0x6573_5546;
 
+    /// Opens `path` as the only `--allow-root`, whatever filesystem it is on.
+    fn open_allow_root(path: &Path) -> Vec<AllowRoot> {
+        open_allow_roots_with(&[path.to_path_buf()], |_| Ok(EXT4_MAGIC)).unwrap()
+    }
+
     /// The peer's mount namespace and the worker's own.
     struct FakeMountInspector {
         /// Mounts by mount namespace ID and mount ID.
@@ -2020,7 +2025,7 @@ mod tests {
             return;
         };
         let tmp = TempDir::new().unwrap();
-        let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+        let allow_roots = open_allow_root(tmp.path());
         // `fstat` would reject FD 0 with `ENOTDIR`, so any other error came before it.
         let file = tmp.path().join("file");
         fs::write(&file, b"").unwrap();
@@ -2087,7 +2092,7 @@ mod tests {
         }
         let file = tmp.path().join("file");
         fs::write(&file, b"").unwrap();
-        let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+        let allow_roots = open_allow_root(tmp.path());
 
         // Requests the layers `fds`, each on the mount with the corresponding ID in the peer's
         // namespace.
@@ -2183,7 +2188,7 @@ mod tests {
         fn new() -> Option<Self> {
             let (allowed_u, allowed_g) = own_allowed_ranges()?;
             let tmp = TempDir::new().unwrap();
-            let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+            let allow_roots = open_allow_root(tmp.path());
             let store = allow_roots[0].path.join("store");
             let fds = ["l1/diff", "ctr/diff", "ctr/work"].map(|name| {
                 let dir = store.join(name);
@@ -2446,9 +2451,7 @@ mod tests {
     fn open_root_with_nested_dirs(tmp: &TempDir) -> AllowRoot {
         fs::create_dir_all(tmp.path().join("a/b")).unwrap();
         std::os::unix::fs::symlink("a", tmp.path().join("link")).unwrap();
-        open_allow_roots(&[tmp.path().to_path_buf()])
-            .unwrap()
-            .remove(0)
+        open_allow_root(tmp.path()).remove(0)
     }
 
     fn dir_identity(path: &Path) -> (u64, u64) {
@@ -2554,7 +2557,7 @@ mod tests {
         fs::create_dir_all(&unlinked_dir).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
         fs::write(&regular_file, b"not-a-dir").unwrap();
-        let allow_roots = open_allow_roots(std::slice::from_ref(&allowed_dir)).unwrap();
+        let allow_roots = open_allow_root(&allowed_dir);
 
         let assert_rejected = |fd: OwnedFd, want_errno: Errno, want_message: &str| {
             let fds = [fd];
@@ -2606,7 +2609,7 @@ mod tests {
         let base = tmp.path().join("store");
         fs::create_dir_all(base.join("l1")).unwrap();
         fs::create_dir_all(base.join("l2/diff")).unwrap();
-        let allow_roots = open_allow_roots(&[tmp.path().to_path_buf()]).unwrap();
+        let allow_roots = open_allow_root(tmp.path());
         let fds = ["l1", "l2/diff"].map(|rel| open_dir_opath(base.join(rel)).unwrap());
 
         let PreparedLayers {
