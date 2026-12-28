@@ -56,6 +56,10 @@ RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+# This is a denylist (the leading ~ applies to the whole list) because an allowlist could block
+# statmount() and listmount(), which the daemon needs, on hosts whose systemd or libseccomp is too
+# old to know them.
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
 KeyringMode=private
 
 # 1 supervisor + 2 processes (worker and helper) for each of up to 256 --max-workers, plus margin.
