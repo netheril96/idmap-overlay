@@ -15,7 +15,7 @@ use idmap_overlay::daemon::{
     DaemonCommand, DaemonConfig, ListenerSource, SUID_DUMPABLE_PATH, check_suid_dumpable_at,
     open_allow_roots, resolve_listener_source, validate_and_canonicalize_priv_mp,
 };
-use idmap_overlay::sys::systemd::take_systemd_listener_fd;
+use idmap_overlay::sys::systemd::{SystemdError, claim_systemd_listener_and_sweep_fds};
 
 fn print_usage() {
     eprintln!(
@@ -55,9 +55,14 @@ fn main() -> ExitCode {
         }
     };
 
-    // Claim the listener before opening any other FD, so that FD 3 can only be an inherited one.
-    let systemd_fd = match take_systemd_listener_fd() {
+    // This must come before opening any other FD, because it assumes that FD 3 was inherited and
+    // closes all others.
+    let systemd_fd = match claim_systemd_listener_and_sweep_fds() {
         Ok(fd) => fd,
+        Err(err @ SystemdError::Sweep(_)) => {
+            eprintln!("idmap-overlayd: {err}");
+            return ExitCode::from(2);
+        }
         Err(err) => {
             eprintln!("idmap-overlayd: invalid systemd socket activation: {err}");
             return ExitCode::from(2);

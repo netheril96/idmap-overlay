@@ -7,14 +7,16 @@
 //! Because this binary runs with `harness = false`, `main()` executes on the sole process thread
 //! (zero background libtest threads), upholding the single-threaded precondition for `fork()` and
 //! ensuring process-directed `SIGTERM` / `SIGCHLD` signals are delivered strictly through
-//! `SignalFd` with zero sleeps and zero flakiness.
+//! `SignalFd`. Only tests that wait for a spawned `idmap-overlayd` binary sleep, between bounded
+//! retries.
 
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use idmap_overlay::backend::{LayerConfigBackend, MountError, WorkerPauseCreds};
 use idmap_overlay::daemon::supervisor::{
@@ -22,16 +24,17 @@ use idmap_overlay::daemon::supervisor::{
     run_supervisor,
 };
 use idmap_overlay::daemon::worker::MountWorker;
+use idmap_overlay::sys::mount::fstatfs_magic;
 use idmap_overlay::sys::ns::{fork_process, lookup_username_by_uid_isolated};
 use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, send_with_fds, set_socket_timeouts};
 use idmap_overlay_core::ids::{HostGid, HostUid};
-use idmap_overlay_core::mount_policy::PropagatedMountFlags;
+use idmap_overlay_core::mount_policy::{PropagatedMountFlags, is_allowed_fs_magic};
 use idmap_overlay_core::path_policy::ValidatedRelativeLayers;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::{self, Errno};
+use rustix::io::{self, Errno, FdFlags, fcntl_setfd};
 use rustix::net::{
-    AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
-    socketpair,
+    AddressFamily, Shutdown, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
+    shutdown, socket_with, socketpair,
 };
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{
@@ -88,7 +91,7 @@ fn decode_stats(bytes: [u8; 32]) -> SupervisorStats {
     }
 }
 
-fn connect_seqpacket(sock_path: &Path) -> OwnedFd {
+fn try_connect_seqpacket(sock_path: &Path) -> io::Result<OwnedFd> {
     let fd = socket_with(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -98,8 +101,35 @@ fn connect_seqpacket(sock_path: &Path) -> OwnedFd {
     .unwrap();
     set_socket_timeouts(&fd, Duration::from_secs(5)).unwrap();
     let addr = SocketAddrUnix::new(sock_path).unwrap();
-    connect(&fd, &addr).unwrap();
-    fd
+    connect(&fd, &addr)?;
+    Ok(fd)
+}
+
+fn connect_seqpacket(sock_path: &Path) -> OwnedFd {
+    try_connect_seqpacket(sock_path).unwrap()
+}
+
+/// Calls `attempt` until it returns a value, and panics if that takes more than 10 seconds.
+fn retry_until<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(10));
+    }
+}
+
+/// Kills and reaps a child process that is still running when a test ends or fails.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        // Does nothing if the child has been reaped already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn wait_child(pid: Pid) -> WaitStatus {
@@ -691,13 +721,14 @@ fn test_daemon_binary_cli_fail_fast() {
         "expected missing LISTEN_FDS/--socket diagnostic, got: {no_sock_err}"
     );
 
-    // 5. Malformed LISTEN_FDS fails closed with exit code 2 and LISTEN_FDS diagnostic.
+    // 5. Malformed LISTEN_FDS fails closed with exit code 2 and LISTEN_FDS diagnostic, before the
+    //    missing --socket and the bad --priv-mp are noticed.
     let bad_sd = Command::new(bin)
         .args([
             "--allow-root",
             allow_dir.to_str().unwrap(),
             "--priv-mp",
-            mp_ok.to_str().unwrap(),
+            mp_bad.to_str().unwrap(),
         ])
         .env_remove("LISTEN_PID")
         .env("LISTEN_FDS", "notanumber")
@@ -706,9 +737,74 @@ fn test_daemon_binary_cli_fail_fast() {
     assert_eq!(bad_sd.status.code(), Some(2));
     let bad_sd_err = String::from_utf8_lossy(&bad_sd.stderr);
     assert!(
-        bad_sd_err.contains("LISTEN_FDS"),
+        bad_sd_err.contains("malformed LISTEN_FDS"),
         "expected malformed LISTEN_FDS diagnostic, got: {bad_sd_err}"
     );
+}
+
+fn test_daemon_binary_closes_inherited_fds_at_startup() {
+    let tmp = TempDir::new().unwrap();
+    let magic = fstatfs_magic(fs::File::open(tmp.path()).unwrap()).unwrap();
+    if !is_allowed_fs_magic(magic) {
+        eprintln!(
+            "supervisor_seam: skipping inherited FD test (TMPDIR filesystem {magic:#x} is not allowed)"
+        );
+        return;
+    }
+    let allow_dir = tmp.path().join("allow");
+    let mp = tmp.path().join("mp");
+    fs::create_dir(&allow_dir).unwrap();
+    fs::create_dir(&mp).unwrap();
+    for dir in [tmp.path(), &mp] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sock_path = tmp.path().join("daemon.sock");
+
+    let (read_end, write_end) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    // Only the write end is inherited.
+    fcntl_setfd(&write_end, FdFlags::empty()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_idmap-overlayd"))
+        .arg("--allow-root")
+        .arg(&allow_dir)
+        .arg("--priv-mp")
+        .arg(&mp)
+        .arg("--socket")
+        .arg(&sock_path)
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .spawn()
+        .unwrap();
+    let mut daemon = KillOnDrop(child);
+    drop(write_end);
+
+    // Fails while the socket does not exist, is not listening, or still has mode 0.
+    let client = retry_until("idmap-overlayd to listen", || {
+        let status = daemon.0.try_wait().unwrap();
+        assert_eq!(status, None, "idmap-overlayd exited during startup");
+        try_connect_seqpacket(&sock_path).ok()
+    });
+    // A worker hangs up on a client that sends nothing. By then, the daemon handles signals.
+    shutdown(&client, Shutdown::Write).unwrap();
+    assert_eq!(
+        recv_with_fds(&client, 64, 0).unwrap_err(),
+        SockRecvError::PeerClosed
+    );
+
+    // The daemon held the only write end, so EOF means that it was closed.
+    let timeout = Timespec {
+        tv_sec: 10,
+        tv_nsec: 0,
+    };
+    let ready = poll(&mut [PollFd::new(&read_end, PollFlags::IN)], Some(&timeout)).unwrap();
+    assert_eq!(ready, 1, "idmap-overlayd kept an inherited FD open");
+    assert_eq!(io::read(&read_end, &mut [0u8; 1]), Ok(0));
+    let status = daemon.0.try_wait().unwrap();
+    assert_eq!(status, None, "the pipe was closed by the daemon exiting");
+
+    kill_process(Pid::from_child(&daemon.0), Signal::TERM).unwrap();
+    let status = retry_until("idmap-overlayd to exit", || daemon.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+    assert!(!sock_path.exists(), "socket must be unlinked on SIGTERM");
 }
 
 fn main() {
@@ -722,5 +818,6 @@ fn main() {
     test_graceful_shutdown_sigterm_and_panic_isolation();
     test_mount_worker_disables_dumpable_before_first_receive();
     test_daemon_binary_cli_fail_fast();
-    println!("supervisor_seam: all 10 single-threaded supervisor/daemon tests passed");
+    test_daemon_binary_closes_inherited_fds_at_startup();
+    println!("supervisor_seam: all 11 single-threaded supervisor/daemon tests passed");
 }

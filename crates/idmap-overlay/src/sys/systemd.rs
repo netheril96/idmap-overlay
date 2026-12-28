@@ -1,4 +1,5 @@
-//! Systemd socket activation (`LISTEN_PID` / `LISTEN_FDS`) parsing and FD 3 validation.
+//! Systemd socket activation (`LISTEN_PID` / `LISTEN_FDS`) parsing and FD 3 validation, and closing
+//! of all other inherited descriptors.
 
 use std::env::VarError;
 use std::error::Error;
@@ -33,7 +34,8 @@ pub enum ListenFdsState {
     Activated,
 }
 
-/// Error returned when validating systemd socket activation environment or inherited FD.
+/// Error returned when validating systemd socket activation environment or inherited FD, or when
+/// closing the other inherited descriptors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemdError {
     /// `LISTEN_PID` was set but was not a valid strictly positive decimal `u32` PID.
@@ -58,6 +60,8 @@ pub enum SystemdError {
     WrongSocketType(SocketType),
     /// Inherited socket was not in listening state (`SO_ACCEPTCONN == 0`).
     NotListening,
+    /// Closing the other inherited descriptors failed. This is unrelated to socket activation.
+    Sweep(Errno),
 }
 
 impl fmt::Display for SystemdError {
@@ -95,6 +99,7 @@ impl fmt::Display for SystemdError {
             Self::NotListening => {
                 write!(f, "systemd listener FD is not listening (SO_ACCEPTCONN=0)")
             }
+            Self::Sweep(e) => write!(f, "failed to close inherited file descriptors: {e}"),
         }
     }
 }
@@ -227,42 +232,9 @@ fn claim_listener_fd_once(taken: &AtomicBool, raw_fd: RawFd) -> Result<OwnedFd, 
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
 }
 
-/// Inspects `LISTEN_PID`/`LISTEN_FDS` from the current process environment and, if systemd
-/// activated FD `3` for this process, validates it and takes ownership of it as an `OwnedFd`.
-///
-/// Enforces single ownership via an atomic guard so subsequent calls after FD `3` has been
-/// claimed return `Err(SystemdError::AlreadyTaken)` rather than risking double-close.
-pub fn take_systemd_listener_fd() -> Result<Option<OwnedFd>, SystemdError> {
-    let listen_pid = match std::env::var("LISTEN_PID") {
-        Ok(v) => Some(v),
-        Err(VarError::NotPresent) => None,
-        Err(VarError::NotUnicode(os)) => {
-            return Err(SystemdError::InvalidListenPid(
-                os.to_string_lossy().into_owned(),
-            ));
-        }
-    };
-    let listen_fds = match std::env::var("LISTEN_FDS") {
-        Ok(v) => Some(v),
-        Err(VarError::NotPresent) => None,
-        Err(VarError::NotUnicode(os)) => {
-            return Err(SystemdError::InvalidListenFds(
-                os.to_string_lossy().into_owned(),
-            ));
-        }
-    };
-
-    let current_pid = getpid().as_raw_nonzero().get() as u32;
-    match parse_listen_fds_env(listen_pid.as_deref(), listen_fds.as_deref(), current_pid)? {
-        ListenFdsState::None => Ok(None),
-        ListenFdsState::Activated => {
-            claim_listener_fd_once(&SYSTEMD_LISTENER_TAKEN, SD_LISTEN_FDS_START as RawFd).map(Some)
-        }
-    }
-}
-
-/// Claims the systemd listener like [`take_systemd_listener_fd`], then closes every other inherited
-/// descriptor: FD `4` and above if a listener was claimed, FD `3` and above otherwise.
+/// If `LISTEN_PID` and `LISTEN_FDS` say that systemd passed a listener to this process on FD `3`,
+/// validates it and takes ownership of it. Then closes every other inherited descriptor: FD `4` and
+/// above if a listener was claimed, FD `3` and above otherwise.
 ///
 /// Must be called first thing at startup, before this process opens any descriptor it means to
 /// keep. The kernel cannot tell an inherited descriptor from one this process opened without
@@ -270,13 +242,39 @@ pub fn take_systemd_listener_fd() -> Result<Option<OwnedFd>, SystemdError> {
 ///
 /// Runs at most once per process: any later call returns `Err(SystemdError::AlreadyTaken)` without
 /// closing anything, whatever the first call returned. If claiming the listener fails, nothing is
-/// closed. If closing fails, the claimed listener is closed and the error is returned.
+/// closed. If closing fails, the claimed listener is closed and `Err(SystemdError::Sweep)` is
+/// returned.
 pub fn claim_systemd_listener_and_sweep_fds() -> Result<Option<OwnedFd>, SystemdError> {
-    claim_and_sweep_with(
-        &STARTUP_FD_INIT_DONE,
-        take_systemd_listener_fd,
-        close_fds_from,
-    )
+    let claim = || {
+        let listen_pid = match std::env::var("LISTEN_PID") {
+            Ok(v) => Some(v),
+            Err(VarError::NotPresent) => None,
+            Err(VarError::NotUnicode(os)) => {
+                return Err(SystemdError::InvalidListenPid(
+                    os.to_string_lossy().into_owned(),
+                ));
+            }
+        };
+        let listen_fds = match std::env::var("LISTEN_FDS") {
+            Ok(v) => Some(v),
+            Err(VarError::NotPresent) => None,
+            Err(VarError::NotUnicode(os)) => {
+                return Err(SystemdError::InvalidListenFds(
+                    os.to_string_lossy().into_owned(),
+                ));
+            }
+        };
+
+        let current_pid = getpid().as_raw_nonzero().get() as u32;
+        match parse_listen_fds_env(listen_pid.as_deref(), listen_fds.as_deref(), current_pid)? {
+            ListenFdsState::None => Ok(None),
+            ListenFdsState::Activated => {
+                claim_listener_fd_once(&SYSTEMD_LISTENER_TAKEN, SD_LISTEN_FDS_START as RawFd)
+                    .map(Some)
+            }
+        }
+    };
+    claim_and_sweep_with(&STARTUP_FD_INIT_DONE, claim, close_fds_from)
 }
 
 /// Implements [`claim_systemd_listener_and_sweep_fds`] with an injected latch, claim, and sweep.
@@ -297,7 +295,7 @@ fn claim_and_sweep_with<T>(
         Some(_) => SD_LISTEN_FDS_START + 1,
         None => SD_LISTEN_FDS_START,
     };
-    sweep(min_fd).map_err(SystemdError::Io)?;
+    sweep(min_fd).map_err(SystemdError::Sweep)?;
     Ok(listener)
 }
 
@@ -584,7 +582,15 @@ mod tests {
         for claimed in [Some(Rc::clone(&listener)), None] {
             let init_done = AtomicBool::new(false);
             let result = claim_and_sweep_with(&init_done, || Ok(claimed), |_| Err(Errno::NOSYS));
-            assert_eq!(result, Err(SystemdError::Io(Errno::NOSYS)));
+            let err = result.unwrap_err();
+            assert_eq!(err, SystemdError::Sweep(Errno::NOSYS));
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "failed to close inherited file descriptors: {}",
+                    Errno::NOSYS
+                )
+            );
             assert_eq!(Rc::strong_count(&listener), 1);
             assert_second_call_is_rejected(&init_done);
         }
