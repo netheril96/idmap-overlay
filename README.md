@@ -43,12 +43,17 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now idmap-overlayd.socket
 ```
 
-If you are upgrading and `idmap-overlayd.socket` is already running, restart it so that the new socket permissions take effect:
+If you are upgrading and `idmap-overlayd.socket` is already running, restart it so that the new socket permissions (`0660`) and `Backlog=64` take effect:
 
 ```bash
 sudo systemctl stop idmap-overlayd.service idmap-overlayd.socket
 sudo systemctl start idmap-overlayd.socket
 ```
+
+Two older configurations now make `idmap-overlayd` exit with code `2` at startup:
+
+- **No `CAP_KILL`**: a daemon running as root now needs this capability. Install the new `idmap-overlayd.service` together with the new binary, and make sure that any drop-in that resets `CapabilityBoundingSet=` includes `CAP_KILL`.
+- **`--socket` together with systemd socket activation**: older versions ignored `--socket` in this case. Remove it from any drop-in for `idmap-overlayd.service`.
 
 ### Granting Users Access (`idmap-overlay` Group)
 
@@ -57,6 +62,8 @@ The socket `/run/idmap-overlayd.sock` is `0660` and owned by `root:idmap-overlay
 ```bash
 sudo usermod -aG idmap-overlay <user>
 ```
+
+Only add users you trust: any member can occupy the daemon's worker slots and so delay or block mounts for the other members, because there is no per-user limit.
 
 Processes that are already running do not get the new group. This includes the user's login sessions and their systemd user manager (`user@<uid>.service`), which starts Podman user services and Quadlets and can outlive a logout. Restart both by rebooting or running the following command, which **kills all of the user's processes, including running containers**:
 
@@ -89,7 +96,7 @@ sudo systemctl restart idmap-overlayd.service
 
 > **Note:** `--priv-mp` (default `/run/idmap-overlayd/mp`) and every ancestor directory up to `/` must have world traversal bits (`0111`, e.g. `0755`), or `idmap-overlayd` refuses to start. This is a conservative startup check: workers enter `--priv-mp` and make it their root (`pivot_root`) before they join the peer's pause user namespace, so they do not depend on these bits.
 
-> **Note:** Every `--allow-root` directory must be on a supported filesystem (see [Requirements](#requirements)). If any of them is not, `idmap-overlayd` exits with code `2` at startup and serves none of them. For example, the default unit cannot start on a host where `/home` is an indirect `autofs` mount.
+> **Note:** Every `--allow-root` directory must be on a supported filesystem (see [Requirements](#requirements)). If any of them is not, `idmap-overlayd` exits with code `2` at startup and serves none of them. For example, the default unit cannot start on a host where `/home` is an indirect `autofs` mount. Do not keep container storage under `/usr`, `/boot`, `/efi`, or `/etc`, because the unit makes them read-only for the daemon (`ProtectSystem=full`).
 
 > **Note:** Without systemd socket activation, `--socket <PATH>` makes the daemon create the socket itself. The socket then gets the daemon's own group and mode `0660` (change the mode with `--socket-mode`). Its directory must be owned by the daemon's user and must not be writable by group or others, even if it is sticky, so `--socket /tmp/x.sock` is refused.
 

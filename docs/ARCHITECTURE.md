@@ -238,9 +238,10 @@ Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteout
    - Canonicalizes `lower_path`, opens its parent directory (`parent_fd`), then opens the layer root relative to it (`root_fd`), both with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
    - Reads the marker xattr of this layer from `parent_fd` (see [Marker xattr](#marker-xattr)). If it is valid, returns `Ok(())` immediately (zero `flock`, zero directory walk).
 2. **Slow path (runs once per newly pulled/committed layer)**:
-   - Acquires an exclusive `flock(LOCK_EX)` on `root_fd` (RAII `FlockGuard`), then re-checks the marker (double-checked locking for concurrent container starts).
+   - Acquires an exclusive `flock` on `root_fd` (RAII `FlockGuard`), trying `LOCK_EX | LOCK_NB` every `10 ms` for up to `5 s` while another process holds it, then re-checks the marker (double-checked locking for concurrent container starts).
    - Performs an iterative DFS using `DirFrame { fd: OwnedFd, pending_subdirs: Vec<CString> }` and `rustix::fs::RawDir` (`getdents64`):
      - Holds at most **`O(tree depth)`** simultaneously open FDs (preventing `EMFILE` on wide trees such as `node_modules/` or `/usr/share/doc`).
+     - Allows directories to be nested at most `min(soft_nofile / 2, 512)` levels deep, where `soft_nofile` is the client's soft `RLIMIT_NOFILE`. This leaves at least half of the limit for other FDs.
      - Performs **zero `stat()` calls on normal files** (checks `d_type` + `.wh.` prefix; falls back to `statat(SYMLINK_NOFOLLOW)` only for `DT_UNKNOWN`).
      - Never follows symlinks (`O_NOFOLLOW | O_DIRECTORY`).
      - Skips non-empty `.wh.*` files, symlinks, and AUFS internal metadata (`.wh..wh.*` other than `.wh..wh..opq`), while correctly converting dotfiles like `.wh..hidden` -> `.hidden`.
@@ -248,7 +249,7 @@ Before mounting, `idmap-overlay-client` runs `whiteout::normalize_lower_whiteout
      - `.wh..wh..opq`: `fsetxattr(dir_fd, "user.overlay.opaque", b"y")` then `unlinkat`.
      - `.wh.<name>`: **crash-safe order** — `mknodat(dir_fd, <name>, S_IFCHR, 0, 0)` **first** (if `EEXIST`, verifies existing node is already `S_IFCHR && rdev == 0` for idempotent crash recovery, otherwise fails closed), then `unlinkat(".wh.<name>")`.
      - Restores modified directory `(atime, mtime)` via `futimens`.
-   - Fails closed immediately without stamping the marker on any conversion error.
+   - Fails closed without stamping the marker if the lock is not acquired in time, directories are nested too deeply, or any conversion fails.
    - On completion, removes the legacy marker from `root_fd` (best effort), then stamps the marker on `parent_fd`.
 
 ### Marker xattr
@@ -277,16 +278,20 @@ The marker is on the parent directory (`<graphroot>/overlay/<layer>/` for Podman
 
 - Strictly single-threaded in the parent process (safe for `fork()` without mutex lock poisoning).
 - Ignores `SIGPIPE`; captures `SIGCHLD`, `SIGTERM`, `SIGINT` via `signalfd(SFD_NONBLOCK | SFD_CLOEXEC)`.
+- At startup, before opening anything else, closes every inherited FD except `0`–`2` and the systemd listener (FD `3`, if passed).
+- **Who can connect**: `idmap-overlayd.socket` creates `/run/idmap-overlayd.sock` as `0660 root:idmap-overlay` with `Backlog=64`. Self-bound sockets have the same backlog, and by default also `0660` (`DEFAULT_SOCKET_MODE`) but with the daemon's own group.
+  - Group members are trusted not to deny service to each other. There is no per-user limit, so any member can occupy all worker slots (each normally for at most `--worker-timeout-ms`) and delay or block the mounts of other members.
 - Self-bound sockets (`--socket`) are protected against other users replacing the socket file:
   - The canonical parent directory must pass `validate_safe_dir_chain` with `UnmappedAncestorsOnly`: owned by the daemon's effective UID, not writable by group or others (even if sticky), and below ancestors that other users cannot tamper with. `--socket /tmp/x.sock` is therefore refused. The parent directory FD stays open, and the socket file is later accessed relative to it.
   - `bind()` runs under an RAII `umask(0o777)` guard. The new entry is then opened with `O_PATH | O_NOFOLLOW` and must be a socket with mode `0`, owned by the effective UID, on the same `st_dev` as the parent.
   - Permissions are widened to `--socket-mode` only after `listen()`, via `chmod("/proc/self/fd/<fd>")` on that verified `O_PATH` FD. This leaves no bind-to-chmod or pre-listen permission race.
   - Cleanup, on shutdown or if `listen()` or `chmod()` fails, calls `unlinkat` only if the entry is still a socket with the same `(st_dev, st_ino)`.
 - **Backpressure without busy-spinning**: omits `listen_fd` from `poll()` while `active_workers.len() >= max_workers` (default `16`, limit `1..=256`), letting the kernel `SOCK_SEQPACKET` listen backlog queue callers cleanly.
+- **Backoff on failures**: if `accept4` fails with a recoverable error (such as `EMFILE`) or `fork` fails, stops polling `listen_fd` for `10 ms`, doubling up to `500 ms` until a worker is forked successfully. `LogRateLimiter` limits log lines about these failures and failed kills to a burst of `16`, then one per second.
 - Accepts `cfd` with `SOCK_CLOEXEC` (explicitly without `SOCK_NONBLOCK` so `SO_RCVTIMEO`/`SO_SNDTIMEO` work in the worker).
-- **`CLOCK_MONOTONIC` watchdog**: computes `poll()` timeout from the earliest active worker's `Instant` deadline (`--worker-timeout-ms`, default `10_000 ms`). On expiry, sends `SIGKILL` and keeps tracking the PID until `waitpid(WNOHANG)` reaps it (preventing zombies and PID-reuse kill races).
+- **`CLOCK_MONOTONIC` watchdog**: computes `poll()` timeout from the earliest active worker's `Instant` deadline (`--worker-timeout-ms`, default `10_000 ms`). On expiry, sends `SIGKILL` and keeps tracking the PID until `waitpid(WNOHANG)` reaps it (preventing zombies and PID-reuse kill races). If `kill` fails with anything but `ESRCH`, tries again every `1 s`.
 - Fails closed on `POLLERR` / `POLLNVAL` on either polled FD.
-- Graceful shutdown on `SIGTERM`/`SIGINT`: stops accepting, waits up to `2 s` grace before `SIGKILL`+reap of remaining workers, and unlinks `--socket` **only** when self-bound (never when systemd socket-activated via `LISTEN_FDS=1`).
+- Graceful shutdown on `SIGTERM`/`SIGINT`: stops accepting, waits up to `2 s` grace before `SIGKILL`+reap of remaining workers (failed kills are retried as above), and unlinks `--socket` **only** when self-bound (never when systemd socket-activated via `LISTEN_FDS=1`).
 
 ### Binary IPC Protocol (`crates/core/src/proto.rs`)
 
