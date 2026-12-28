@@ -6,7 +6,7 @@
 
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
 use idmap_overlay_core::ids::{GidAxis, HostUid, IdDomain, UidAxis};
@@ -125,46 +125,36 @@ pub fn exit_immediately(code: i32) -> ! {
 
 /// Closes every file descriptor except `keep_a` and `keep_b` using Linux `close_range(2)`.
 ///
+/// Stops at the first error, so some other descriptors may then still be open.
+///
 /// Intended strictly for freshly forked single-threaded helper children that immediately
 /// perform a minimal syscall sequence and terminate via [`exit_immediately`].
-#[allow(unsafe_code)]
-fn close_all_fds_except(keep_a: BorrowedFd<'_>, keep_b: BorrowedFd<'_>) {
-    let a = keep_a.as_raw_fd();
-    let b = keep_b.as_raw_fd();
-    if a < 0 || b < 0 {
-        return;
-    }
-    let (lo, hi) = if a <= b {
-        (a as u32, b as u32)
-    } else {
-        (b as u32, a as u32)
-    };
+fn close_all_fds_except(keep_a: BorrowedFd<'_>, keep_b: BorrowedFd<'_>) -> io::Result<()> {
+    close_spans_except(keep_a.as_raw_fd(), keep_b.as_raw_fd(), close_range_span)
+}
 
-    let close_span = |first: u32, last: u32| {
-        if first <= last {
-            // SAFETY: `close_range(first, last, 0)` only closes descriptors outside `{lo, hi}`
-            // in a freshly forked helper child that exits via `_exit`. Variadic `syscall` reads
-            // register-width arguments, so 32-bit integers are widened explicitly.
-            let _ = unsafe {
-                libc::syscall(
-                    libc::SYS_close_range,
-                    first as libc::c_ulong,
-                    last as libc::c_ulong,
-                    0 as libc::c_ulong,
-                )
-            };
-        }
+/// Calls `close_span(first, last)` for each non-empty inclusive range of descriptor numbers that
+/// excludes `keep_a` and `keep_b`, in ascending order, stopping at the first error.
+///
+/// `keep_a` and `keep_b` may be equal. Returns `Errno::BADF` if either is negative.
+fn close_spans_except(
+    keep_a: RawFd,
+    keep_b: RawFd,
+    mut close_span: impl FnMut(u32, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    let (Ok(a), Ok(b)) = (u32::try_from(keep_a), u32::try_from(keep_b)) else {
+        return Err(Errno::BADF);
     };
+    let (lo, hi) = (a.min(b), a.max(b));
 
     if lo > 0 {
-        close_span(0, lo - 1);
+        close_span(0, lo - 1)?;
     }
     if lo + 1 < hi {
-        close_span(lo + 1, hi - 1);
+        close_span(lo + 1, hi - 1)?;
     }
-    if hi < u32::MAX {
-        close_span(hi + 1, u32::MAX);
-    }
+    // `hi` came from an `i32`, so `hi + 1` cannot overflow.
+    close_span(hi + 1, u32::MAX)
 }
 
 /// Closes every file descriptor numbered `min_fd` or higher using Linux `close_range(2)`.
@@ -172,16 +162,24 @@ fn close_all_fds_except(keep_a: BorrowedFd<'_>, keep_b: BorrowedFd<'_>) {
 /// Intended strictly for a single sweep at process startup, before this process owns any descriptor
 /// `>= min_fd`. Calling it later would close descriptors behind the back of their owners, which
 /// could then close or use an unrelated descriptor that reused the number.
-#[allow(unsafe_code)]
 pub(crate) fn close_fds_from(min_fd: u32) -> io::Result<()> {
-    // SAFETY: `close_range` accesses no user memory. The caller guarantees that nothing in this
-    // process owns a descriptor `>= min_fd`. Variadic `syscall` reads register-width arguments, so
-    // 32-bit integers are widened explicitly.
+    close_range_span(min_fd, u32::MAX)
+}
+
+/// Closes every file descriptor in the inclusive range `first..=last` (`close_range(2)`).
+///
+/// Callers must ensure that nothing in this process uses or closes a descriptor in the range
+/// afterwards.
+#[allow(unsafe_code)]
+fn close_range_span(first: u32, last: u32) -> io::Result<()> {
+    // SAFETY: `close_range` accesses no user memory, and the caller guarantees that no descriptor
+    // in the range is still in use. Variadic `syscall` reads register-width arguments, so 32-bit
+    // integers are widened explicitly.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_close_range,
-            min_fd as libc::c_ulong,
-            u32::MAX as libc::c_ulong,
+            first as libc::c_ulong,
+            last as libc::c_ulong,
             0 as libc::c_ulong,
         )
     };
@@ -270,9 +268,14 @@ fn validate_map_lengths(
 /// `gid_map_text`, returning an `O_RDONLY | O_CLOEXEC` FD to its `/proc/<pid>/ns/user`.
 ///
 /// Uses `fork()` + `unshare(CLONE_NEWUSER)` + `pipe_with(O_CLOEXEC)`. The helper child sets
-/// `PR_SET_PDEATHSIG(SIGKILL)` followed by a `getppid()` race check, closes all inherited FDs
-/// except its two synchronization pipe ends, unshares `CLONE_NEWUSER`, signals readiness, blocks
-/// on pipe EOF, and exits via `_exit(0)`. The parent always reaps the helper before returning.
+/// `PR_SET_PDEATHSIG(SIGKILL)` followed by a `getppid()` race check, disables `PR_SET_DUMPABLE`,
+/// closes all inherited FDs except its two synchronization pipe ends, unshares `CLONE_NEWUSER`,
+/// signals readiness, blocks on pipe EOF, and exits via `_exit(0)`. If a step before readiness
+/// fails, the helper exits early and an error is returned. The parent always reaps the helper
+/// before returning.
+///
+/// Because the helper is not dumpable, the caller needs `CAP_SYS_PTRACE` in its own user namespace
+/// to open the helper's `/proc/<pid>/ns/user`.
 ///
 /// Returns `Errno::INVAL` without forking if either map is empty or is not shorter than one page,
 /// which is the limit Linux sets on a single write to `uid_map` or `gid_map`.
@@ -300,8 +303,15 @@ pub fn create_mapping_userns(uid_map_text: &str, gid_map_text: &str) -> io::Resu
             return 12;
         }
 
+        // Keep processes without `CAP_SYS_PTRACE` from tracing the helper.
+        if set_dumpable(false).is_err() {
+            return 12;
+        }
+
         drop(parent_ends.take());
-        close_all_fds_except(p2c_read.as_fd(), c2p_write.as_fd());
+        if close_all_fds_except(p2c_read.as_fd(), c2p_write.as_fd()).is_err() {
+            return 13;
+        }
 
         match unshare_user_ns() {
             Ok(()) => {
@@ -898,6 +908,62 @@ Cpus_allowed_list:\t0-7
             .collect();
         let at_secure = words.as_chunks::<2>().0.iter().find(|entry| entry[0] == 23);
         assert_eq!(at_secure, Some(&[23, 0]));
+    }
+
+    #[test]
+    fn close_spans_except_covers_everything_but_the_kept_fds() {
+        type Spans = &'static [(u32, u32)];
+        const MAX_FD: u32 = i32::MAX as u32;
+        let cases: [(RawFd, RawFd, Spans); 9] = [
+            (5, 9, &[(0, 4), (6, 8), (10, u32::MAX)]),
+            (9, 5, &[(0, 4), (6, 8), (10, u32::MAX)]),
+            // Same FD twice.
+            (5, 5, &[(0, 4), (6, u32::MAX)]),
+            (0, 0, &[(1, u32::MAX)]),
+            // Adjacent FDs, then a gap of one.
+            (5, 6, &[(0, 4), (7, u32::MAX)]),
+            (5, 7, &[(0, 4), (6, 6), (8, u32::MAX)]),
+            // Lowest and highest possible FDs.
+            (0, 1, &[(2, u32::MAX)]),
+            (
+                1,
+                i32::MAX,
+                &[(0, 0), (2, MAX_FD - 1), (MAX_FD + 1, u32::MAX)],
+            ),
+            (0, i32::MAX, &[(1, MAX_FD - 1), (MAX_FD + 1, u32::MAX)]),
+        ];
+        for (keep_a, keep_b, expected) in cases {
+            let mut spans = Vec::new();
+            let result = close_spans_except(keep_a, keep_b, |first, last| {
+                spans.push((first, last));
+                Ok(())
+            });
+            assert_eq!(result, Ok(()));
+            assert_eq!(spans, expected, "keep {keep_a} and {keep_b}");
+        }
+    }
+
+    #[test]
+    fn close_spans_except_rejects_negative_fds_and_stops_at_first_error() {
+        for (keep_a, keep_b) in [(-1, 5), (5, -1), (i32::MIN, i32::MIN)] {
+            let result = close_spans_except(keep_a, keep_b, |_, _| panic!("must not close"));
+            assert_eq!(result, Err(Errno::BADF));
+        }
+
+        // Keeping 5 and 9 leaves three spans to close.
+        for failing_call in 1..=3 {
+            let mut calls = 0;
+            let result = close_spans_except(5, 9, |_, _| {
+                calls += 1;
+                if calls == failing_call {
+                    Err(Errno::NOSYS)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Err(Errno::NOSYS));
+            assert_eq!(calls, failing_call);
+        }
     }
 
     #[test]
