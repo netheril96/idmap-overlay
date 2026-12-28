@@ -93,6 +93,8 @@ sudo systemctl restart idmap-overlayd.service
 
 > **Note:** Without systemd socket activation, `--socket <PATH>` makes the daemon create the socket itself. The socket then gets the daemon's own group and mode `0660` (change the mode with `--socket-mode`). Its directory must be owned by the daemon's user and must not be writable by group or others, even if it is sticky, so `--socket /tmp/x.sock` is refused.
 
+> **Note:** The service runs without `CAP_DAC_OVERRIDE`, which the daemon is not known to need. If mounts fail with permission errors that you suspect are caused by this, restore it by adding `CapabilityBoundingSet=CAP_DAC_OVERRIDE` under `[Service]` in the drop-in. This line adds to the unit's capabilities and does not replace them.
+
 ## Configure Rootless Podman
 
 In `~/.config/containers/storage.conf`:

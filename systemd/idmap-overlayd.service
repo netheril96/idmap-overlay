@@ -21,9 +21,10 @@ UMask=0022
 
 # Minimal root capability set required for MOUNT_ATTR_IDMAP, /proc/<pid>/ns/user inspection,
 # throwaway U_map uid/gid_map programming, and traversing 0700 user storage directories.
+# CAP_DAC_READ_SEARCH is enough for that traversal, so CAP_DAC_OVERRIDE is not included.
 # CAP_KILL is needed to signal child processes that have switched to another UID: the watchdog's
 # SIGKILL for stuck workers, and the kernel's parent-death signal for helper processes.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_KILL
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH CAP_KILL
 NoNewPrivileges=yes
 
 # Safe kernel/process hardening compatible with CAP_SYS_ADMIN + unshare(CLONE_NEWUSER|CLONE_NEWNS)
