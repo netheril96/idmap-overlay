@@ -514,6 +514,14 @@ mod tests {
         }
     }
 
+    /// Creates a temporary directory that only its owner can write to, whatever the umask is.
+    fn private_temp_dir() -> TempDir {
+        tempfile::Builder::new()
+            .permissions(stdfs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     /// Creates a directory with exactly `mode`, regardless of the umask.
     fn make_dir(path: &Path, mode: u32) {
         stdfs::create_dir(path).unwrap();
@@ -528,7 +536,7 @@ mod tests {
 
     #[test]
     fn validate_safe_dir_chain_returns_canonical_path_and_pinned_fd() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_temp_dir();
         let safe = tmp.path().join("safe");
         make_dir(&safe, 0o700);
         let link = tmp.path().join("link");
@@ -547,7 +555,7 @@ mod tests {
 
     #[test]
     fn validate_safe_dir_chain_rejects_writable_directories() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_temp_dir();
         for mode in [0o720, 0o702, 0o1777] {
             let dir = tmp.path().join(format!("{mode:o}"));
             make_dir(&dir, mode);
@@ -570,7 +578,7 @@ mod tests {
 
     #[test]
     fn validate_safe_dir_chain_rejects_wrong_owner_and_non_directories() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_temp_dir();
         let wrong_uid = geteuid().as_raw() + 1;
         let result = validate_safe_dir_chain(tmp.path(), wrong_uid, UnmappedAncestorsOnly);
         assert_eq!(result.unwrap_err(), Errno::PERM);

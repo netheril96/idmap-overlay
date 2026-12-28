@@ -45,6 +45,15 @@ use rustix::process::{
 use rustix::thread::{CapabilitySet, capabilities};
 use tempfile::TempDir;
 
+/// Creates a temporary directory that only its owner can write to, whatever the umask is.
+/// [`bind_seqpacket_listener`] refuses any other directory.
+fn private_temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 fn read_exact(fd: impl AsFd, buf: &mut [u8]) {
     let fd = fd.as_fd();
     let mut off = 0;
@@ -259,7 +268,7 @@ fn test_isolated_username_lookup_requires_privileges_and_reaps_child() {
 }
 
 fn test_backpressure_max_workers_saturation() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
     let sock_path = tmp.path().join("backpressure.sock");
     let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
 
@@ -345,7 +354,7 @@ fn test_backpressure_max_workers_saturation() {
 }
 
 fn test_sigchld_coalescing_and_zero_zombies() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
     let sock_path = tmp.path().join("coalesce.sock");
     let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
     let (stats_r, stats_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
@@ -393,7 +402,7 @@ fn test_sigchld_coalescing_and_zero_zombies() {
 }
 
 fn test_stalled_worker_sigkill_watchdog() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
     let sock_path = tmp.path().join("watchdog.sock");
     let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
 
@@ -465,7 +474,7 @@ fn test_stalled_worker_sigkill_watchdog() {
 }
 
 fn test_graceful_shutdown_sigterm_and_panic_isolation() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
 
     // Case A: Self-bound socket is unlinked on SIGTERM, and a worker panic stays in the worker.
     let bound_path = tmp.path().join("bound.sock");
@@ -551,7 +560,7 @@ fn test_graceful_shutdown_sigterm_and_panic_isolation() {
 }
 
 fn test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
     let sock_path = tmp.path().join("daemon.sock");
 
     // Capture current umask cleanly (single-threaded binary) and assert restoration.
@@ -594,7 +603,7 @@ fn test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore() {
 }
 
 fn test_bind_seqpacket_listener_rejects_unsafe_parent_and_other_files() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_temp_dir();
     let base = tmp.path();
 
     // Others could replace the socket in these directories, even in the sticky one.
@@ -617,6 +626,8 @@ fn test_bind_seqpacket_listener_rejects_unsafe_parent_and_other_files() {
     symlink(&target, &link).unwrap();
     let dir = base.join("dir");
     fs::create_dir(&dir).unwrap();
+    // With umask 0002, it would be writable by the group.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     for path in [&link, &dir] {
         assert_eq!(
             bind_seqpacket_listener(path, 0o600).err(),
@@ -656,7 +667,7 @@ fn test_supervisor_unlinks_only_the_socket_it_bound() {
         ),
     ];
     for (name, replace) in cases {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_temp_dir();
         let dir = fs::canonicalize(tmp.path()).unwrap();
         let sock_path = dir.join("d.sock");
         let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
