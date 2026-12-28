@@ -30,6 +30,9 @@ const MAX_ACCEPT_BACKOFF: Duration = Duration::from_millis(500);
 /// Number of messages that [`LogRateLimiter`] allows at once after a quiet period.
 const LOG_BURST: u64 = 16;
 
+/// How long to wait before trying again to kill a worker.
+const KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// Listening Unix `SOCK_SEQPACKET` socket managed by the supervisor.
 pub enum ListenerSocket {
     /// Inherited via systemd socket activation (FD `3`); MUST NOT be unlinked on shutdown.
@@ -164,7 +167,9 @@ where
 
 struct ActiveWorker {
     pid: Pid,
+    /// When to kill the worker, or to try again if that failed.
     deadline: Instant,
+    /// Nothing is left to do but wait for the worker to be reaped.
     killed: bool,
 }
 
@@ -339,18 +344,79 @@ fn log_failure(limiter: &mut LogRateLimiter, now: Instant, action: &str, err: Er
     }
 }
 
+/// Records the `result` of sending `SIGKILL` to `worker` at `now`.
+///
+/// Returns the error if the worker may still be running. Its deadline is then moved to
+/// [`KILL_RETRY_DELAY`] after `now`, so that [`enforce_deadlines`] tries again.
+fn apply_watchdog_kill_result(
+    worker: &mut ActiveWorker,
+    result: io::Result<()>,
+    now: Instant,
+) -> Option<Errno> {
+    match result {
+        Ok(()) | Err(Errno::SRCH) => {
+            worker.killed = true;
+            None
+        }
+        Err(err) => {
+            worker.deadline = deadline_after(now, KILL_RETRY_DELAY);
+            Some(err)
+        }
+    }
+}
+
+/// Sends `SIGKILL` to `worker` with `kill`, and logs a failure.
+///
+/// The entry must stay in `active_workers` until `waitpid` reaps it, so that zombies cannot leak
+/// and `SIGKILL` is never sent to a recycled PID.
+fn kill_worker(
+    worker: &mut ActiveWorker,
+    now: Instant,
+    log_limiter: &mut LogRateLimiter,
+    kill: impl FnOnce(Pid) -> io::Result<()>,
+) {
+    let result = kill(worker.pid);
+    if let Some(err) = apply_watchdog_kill_result(worker, result, now) {
+        let action = format!("kill worker {}", worker.pid.as_raw_nonzero());
+        log_failure(log_limiter, now, &action, err);
+    }
+}
+
+/// Kills every worker whose deadline has passed. If that fails, tries again on a later call.
 fn enforce_deadlines(
     active_workers: &mut [ActiveWorker],
     now: Instant,
     stats: &mut SupervisorStats,
+    log_limiter: &mut LogRateLimiter,
+    mut kill: impl FnMut(Pid) -> io::Result<()>,
 ) {
     for worker in active_workers {
         if !worker.killed && now >= worker.deadline {
-            // Send SIGKILL but keep the entry in `active_workers` until `waitpid` reaps it so
-            // zombies cannot leak and SIGKILL is never sent twice or to a recycled PID.
-            let _ = kill_process(worker.pid, Signal::KILL);
-            worker.killed = true;
-            stats.timed_out_workers += 1;
+            kill_worker(worker, now, log_limiter, &mut kill);
+            if worker.killed {
+                stats.timed_out_workers += 1;
+            }
+        }
+    }
+}
+
+/// Kills all remaining workers once `shutdown_deadline` has passed, and clears it.
+///
+/// This happens only once, because [`enforce_deadlines`] tries again to kill a worker for which it
+/// failed. A deadline left in the past would make `poll()` return at once every time.
+fn enforce_shutdown_deadline(
+    active_workers: &mut [ActiveWorker],
+    shutdown_deadline: &mut Option<Instant>,
+    now: Instant,
+    log_limiter: &mut LogRateLimiter,
+    mut kill: impl FnMut(Pid) -> io::Result<()>,
+) {
+    if shutdown_deadline
+        .take_if(|deadline| now >= *deadline)
+        .is_some()
+    {
+        for worker in active_workers.iter_mut().filter(|worker| !worker.killed) {
+            kill_worker(worker, now, log_limiter, &mut kill);
         }
     }
 }
@@ -473,6 +539,7 @@ pub fn run_supervisor(
     let mut shutdown_deadline: Option<Instant> = None;
     let mut backoff = AcceptBackoff::new();
     let mut log_limiter = LogRateLimiter::new(Instant::now());
+    let sigkill = |pid| kill_process(pid, Signal::KILL);
 
     loop {
         let (Some(signals), Some(listen_socket)) = (&signal_fd, &listener) else {
@@ -481,22 +548,25 @@ pub fn run_supervisor(
         reap_exited_workers(&mut active_workers, &mut stats)?;
 
         let now = Instant::now();
-        enforce_deadlines(&mut active_workers, now, &mut stats);
+        enforce_deadlines(
+            &mut active_workers,
+            now,
+            &mut stats,
+            &mut log_limiter,
+            sigkill,
+        );
 
         if shutting_down {
             if active_workers.is_empty() {
                 break;
             }
-            if let Some(sd) = shutdown_deadline
-                && now >= sd
-            {
-                for worker in &mut active_workers {
-                    if !worker.killed {
-                        let _ = kill_process(worker.pid, Signal::KILL);
-                        worker.killed = true;
-                    }
-                }
-            }
+            enforce_shutdown_deadline(
+                &mut active_workers,
+                &mut shutdown_deadline,
+                now,
+                &mut log_limiter,
+                sigkill,
+            );
         }
 
         let can_accept = !shutting_down && active_workers.len() < opts.max_workers;
@@ -643,6 +713,106 @@ mod tests {
         .unwrap();
         assert_eq!(ts_sd.tv_sec, 0);
         assert_eq!(ts_sd.tv_nsec, 50_000_000);
+    }
+
+    /// Creates a worker that has not been killed. Its PID is that of the test process, so it must
+    /// never be passed to a real `kill`.
+    fn live_worker(deadline: Instant) -> ActiveWorker {
+        ActiveWorker {
+            pid: rustix::process::getpid(),
+            deadline,
+            killed: false,
+        }
+    }
+
+    #[test]
+    fn apply_watchdog_kill_result_retries_unless_worker_is_gone() {
+        let long_past = Instant::now();
+        let now = long_past + Duration::from_secs(60);
+        for result in [Ok(()), Err(Errno::SRCH)] {
+            let mut worker = live_worker(long_past);
+            assert_eq!(apply_watchdog_kill_result(&mut worker, result, now), None);
+            assert!(worker.killed, "{result:?}");
+        }
+        for err in [Errno::PERM, Errno::NOMEM] {
+            let mut worker = live_worker(long_past);
+            assert_eq!(
+                apply_watchdog_kill_result(&mut worker, Err(err), now),
+                Some(err)
+            );
+            assert!(!worker.killed, "{err:?}");
+            // Counted from `now`, not from the old deadline, which would still be in the past.
+            assert_eq!(worker.deadline, now + Duration::from_secs(1), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn enforce_deadlines_retries_each_second_until_worker_is_killed() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for last_result in [Ok(()), Err(Errno::SRCH)] {
+            let mut workers = [live_worker(start), live_worker(at(60_000))];
+            let mut stats = SupervisorStats::default();
+            let mut limiter = LogRateLimiter::new(start);
+            // Returns how often `enforce_deadlines` tried to kill a worker.
+            let mut enforce = |workers: &mut [ActiveWorker], now, result| {
+                let mut attempts = 0;
+                enforce_deadlines(workers, now, &mut stats, &mut limiter, |_| {
+                    attempts += 1;
+                    result
+                });
+                (attempts, stats.timed_out_workers)
+            };
+
+            assert_eq!(enforce(&mut workers, at(0), Err(Errno::PERM)), (1, 0));
+            assert_eq!(enforce(&mut workers, at(999), Err(Errno::PERM)), (0, 0));
+            let ts = compute_poll_timeout(&workers, None, AcceptState::Stopped, at(0)).unwrap();
+            assert_eq!((ts.tv_sec, ts.tv_nsec), (1, 0));
+            assert_eq!(enforce(&mut workers, at(1000), Err(Errno::PERM)), (1, 0));
+            assert_eq!(enforce(&mut workers, at(2000), last_result), (1, 1));
+            assert_eq!(enforce(&mut workers, at(10_000), Err(Errno::PERM)), (0, 1));
+            assert_eq!(workers.map(|worker| worker.killed), [true, false]);
+        }
+    }
+
+    #[test]
+    fn enforce_shutdown_deadline_leaves_failed_kills_to_the_watchdog() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut workers = [live_worker(at(60_000)), live_worker(at(60_000))];
+        workers[0].killed = true;
+        let mut shutdown_deadline = Some(at(2000));
+        let mut stats = SupervisorStats::default();
+        let mut limiter = LogRateLimiter::new(start);
+        let mut attempts = 0;
+        let mut kill = |_| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(Errno::PERM)
+            } else {
+                Ok(())
+            }
+        };
+
+        for (now, want_deadline) in [(at(1999), Some(at(2000))), (at(2000), None)] {
+            enforce_shutdown_deadline(
+                &mut workers,
+                &mut shutdown_deadline,
+                now,
+                &mut limiter,
+                &mut kill,
+            );
+            assert_eq!(shutdown_deadline, want_deadline);
+        }
+        assert!(!workers[1].killed);
+        // Sleeps until the next attempt instead of spinning.
+        let ts = compute_poll_timeout(&workers, shutdown_deadline, AcceptState::Stopped, at(2000))
+            .unwrap();
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (1, 0));
+
+        enforce_deadlines(&mut workers, at(3000), &mut stats, &mut limiter, &mut kill);
+        assert!(workers[1].killed);
+        assert_eq!(attempts, 2);
     }
 
     #[test]
