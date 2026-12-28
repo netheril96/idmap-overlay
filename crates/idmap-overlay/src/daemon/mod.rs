@@ -362,12 +362,13 @@ pub enum ListenerSource {
     Bind(PathBuf),
 }
 
-/// Error returned while validating the listener source, startup filesystem resources
-/// (`--allow-root`, `--priv-mp`), or the host's `fs.suid_dumpable` setting.
+/// Error returned while validating the listener source, the daemon's capabilities, startup
+/// filesystem resources (`--allow-root`, `--priv-mp`), or the host's `fs.suid_dumpable` setting.
 #[derive(Debug)]
 pub enum StartupError {
     ConflictingListeners,
     MissingListener,
+    MissingCapKill,
     MissingAllowRoot,
     InvalidAllowRoot { path: PathBuf, reason: String },
     InvalidPrivMp { path: PathBuf, reason: String },
@@ -386,6 +387,10 @@ impl fmt::Display for StartupError {
             Self::MissingListener => write!(
                 f,
                 "neither systemd socket activation (LISTEN_FDS=1) nor --socket <PATH> was supplied"
+            ),
+            Self::MissingCapKill => write!(
+                f,
+                "running as root without CAP_KILL, which is needed to terminate stuck workers"
             ),
             Self::MissingAllowRoot => {
                 write!(f, "at least one --allow-root directory is required")
@@ -416,6 +421,18 @@ pub fn resolve_listener_source(
         (None, Some(path)) => Ok(ListenerSource::Bind(path)),
         (Some(_), Some(_)) => Err(StartupError::ConflictingListeners),
         (None, None) => Err(StartupError::MissingListener),
+    }
+}
+
+/// Checks that a daemon running as root has `CAP_KILL`.
+///
+/// Workers of such a daemon switch to a UID of their peer. Without the capability, the watchdog
+/// could no longer kill them. Any other daemon passes, since its workers normally keep its UID.
+pub fn check_required_root_caps(is_root: bool, has_cap_kill: bool) -> Result<(), StartupError> {
+    if is_root && !has_cap_kill {
+        Err(StartupError::MissingCapKill)
+    } else {
+        Ok(())
     }
 }
 
@@ -823,6 +840,19 @@ mod tests {
             assert!(message.contains("LISTEN_FDS=1"), "{message}");
             assert!(message.contains("--socket"), "{message}");
         }
+    }
+
+    #[test]
+    fn check_required_root_caps_rejects_only_root_without_cap_kill() {
+        for (is_root, has_cap_kill) in [(false, false), (false, true), (true, true)] {
+            assert!(
+                check_required_root_caps(is_root, has_cap_kill).is_ok(),
+                "is_root {is_root}, has_cap_kill {has_cap_kill}"
+            );
+        }
+        let err = check_required_root_caps(true, false).unwrap_err();
+        assert!(matches!(err, StartupError::MissingCapKill));
+        assert!(err.to_string().contains("CAP_KILL"), "{err}");
     }
 
     #[test]

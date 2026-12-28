@@ -12,10 +12,13 @@ use idmap_overlay::daemon::worker::MountWorker;
 use idmap_overlay::daemon::{
     DEFAULT_IO_TIMEOUT_MS, DEFAULT_MAX_WORKERS, DEFAULT_PRIV_MP, DEFAULT_SHUTDOWN_GRACE,
     DEFAULT_SOCKET_MODE, DEFAULT_SUBGID_PATH, DEFAULT_SUBUID_PATH, DEFAULT_WORKER_TIMEOUT_MS,
-    DaemonCommand, DaemonConfig, ListenerSource, SUID_DUMPABLE_PATH, check_suid_dumpable_at,
-    open_allow_roots, resolve_listener_source, validate_and_canonicalize_priv_mp,
+    DaemonCommand, DaemonConfig, ListenerSource, SUID_DUMPABLE_PATH, check_required_root_caps,
+    check_suid_dumpable_at, open_allow_roots, resolve_listener_source,
+    validate_and_canonicalize_priv_mp,
 };
+use idmap_overlay::sys::ns::has_effective_cap_kill;
 use idmap_overlay::sys::systemd::{SystemdError, claim_systemd_listener_and_sweep_fds};
+use rustix::process::geteuid;
 
 fn print_usage() {
     eprintln!(
@@ -76,6 +79,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    let is_root = geteuid().is_root();
+    let has_cap_kill = match is_root.then(has_effective_cap_kill).transpose() {
+        Ok(has_cap_kill) => has_cap_kill.unwrap_or(false),
+        Err(err) => {
+            eprintln!("idmap-overlayd: failed to read own capabilities: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = check_required_root_caps(is_root, has_cap_kill) {
+        eprintln!("idmap-overlayd: {err}");
+        return ExitCode::from(2);
+    }
 
     if let Err(err) = check_suid_dumpable_at(Path::new(SUID_DUMPABLE_PATH)) {
         eprintln!("idmap-overlayd: {err}");
