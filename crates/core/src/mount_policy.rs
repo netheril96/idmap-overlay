@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// Superblock magics of the filesystems that may back an overlay layer.
 pub const ALLOWED_FS_MAGICS: &[u64] = &[
@@ -53,17 +53,20 @@ pub struct PropagatedMountFlags {
     pub nosymfollow: bool,
 }
 
-/// Error returned when the mounts behind the requested layers violate policy.
+/// Error returned when the mounts behind, or on the path to, the requested layers violate policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountPolicyError {
     /// Fewer layers were given than the mount mode needs.
     InvalidLayerCount { count: usize, min: usize },
-    /// A layer is on a filesystem that is not in `ALLOWED_FS_MAGICS`.
+    /// A layer, or a mount on the path to `common_base`, is on a filesystem that is not in
+    /// `ALLOWED_FS_MAGICS`.
     DisallowedFilesystem { magic: u64 },
     /// `upperdir` or `workdir` is on a read-only mount.
     ReadOnlyUpperOrWork,
     /// `upperdir` and `workdir` are on different mounts.
     SplitUpperAndWork,
+    /// A path was not absolute, contained `..`, or was not beneath the expected directory.
+    InvalidPath,
 }
 
 impl fmt::Display for MountPolicyError {
@@ -73,10 +76,11 @@ impl fmt::Display for MountPolicyError {
                 write!(f, "overlay mount has {count} layers (min {min})")
             }
             Self::DisallowedFilesystem { magic } => {
-                write!(f, "layer filesystem is not allowed (magic {magic:#x})")
+                write!(f, "filesystem is not allowed (magic {magic:#x})")
             }
             Self::ReadOnlyUpperOrWork => write!(f, "upperdir or workdir is on a read-only mount"),
             Self::SplitUpperAndWork => write!(f, "upperdir and workdir are on different mounts"),
+            Self::InvalidPath => write!(f, "mount or layer path is invalid"),
         }
     }
 }
@@ -128,6 +132,109 @@ pub fn evaluate_peer_layer_mounts(
     Ok(PropagatedMountFlags {
         noexec: layers.iter().any(|layer| layer.is_noexec),
         nosymfollow: layers.iter().any(|layer| layer.is_nosymfollow),
+    })
+}
+
+/// Returns `true` if `path` is absolute and has no `..` component.
+///
+/// `.` components and repeated slashes are not detected, because `Path` ignores them when comparing
+/// components.
+fn is_clean_abs(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
+}
+
+/// Checks that every mount crossed on the way from `allow_root` down to `common_base` is on a
+/// filesystem in `ALLOWED_FS_MAGICS`.
+///
+/// `init_descendants` are the mounts below `allow_root`'s own mount in the daemon's mount
+/// namespace. Only those strictly beneath `allow_root` and at or above `common_base` are checked.
+/// Callers must check the filesystem of `allow_root` itself separately, and use
+/// `has_blocking_init_submount` for mounts beneath `common_base`.
+///
+/// All paths must be canonical. Returns `InvalidPath` if any path is not absolute or contains `..`,
+/// or if `common_base` is not at or beneath `allow_root`.
+pub fn check_init_path_mounts(
+    allow_root: &Path,
+    common_base: &Path,
+    init_descendants: &[MountSummary],
+) -> Result<(), MountPolicyError> {
+    if !is_clean_abs(allow_root)
+        || !is_clean_abs(common_base)
+        || !common_base.starts_with(allow_root)
+    {
+        return Err(MountPolicyError::InvalidPath);
+    }
+    for mount in init_descendants {
+        let mnt_point = mount.mnt_point.as_path();
+        if !is_clean_abs(mnt_point) {
+            return Err(MountPolicyError::InvalidPath);
+        }
+        let is_crossed = mnt_point != allow_root
+            && mnt_point.starts_with(allow_root)
+            && common_base.starts_with(mnt_point);
+        if is_crossed && !is_allowed_fs_magic(mount.sb_magic) {
+            return Err(MountPolicyError::DisallowedFilesystem {
+                magic: mount.sb_magic,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if any mount in the daemon's mount namespace is at or beneath `common_base`,
+/// whatever its filesystem.
+///
+/// `descendants` must be listed from the unique mount ID of the opened `common_base` FD. That list
+/// excludes the FD's own mount, so an entry at exactly `common_base` is a mount stacked on top of
+/// it.
+///
+/// All paths must be canonical. Fails closed (`true`) if any path is not absolute or contains `..`.
+#[must_use]
+pub fn has_blocking_init_submount(common_base: &Path, descendants: &[MountSummary]) -> bool {
+    !is_clean_abs(common_base)
+        || descendants
+            .iter()
+            .any(|m| !is_clean_abs(&m.mnt_point) || m.mnt_point.starts_with(common_base))
+}
+
+/// Returns `true` if any mount in the peer's mount namespace could change what the requested layers
+/// contain, or is an unexpected mount next to them.
+///
+/// `descendants` must exclude the layers' own mounts. Mounts outside `common_base` are ignored. A
+/// mount at or beneath `common_base` blocks the request if either:
+/// - It is at, above, or beneath any path in `layer_paths`, whatever its filesystem. This includes
+///   a mount stacked on `common_base` itself.
+/// - It is beside every layer and is not overlayfs. Overlayfs is allowed there because the mounts
+///   of other containers (`overlay/<id>/merged`) sit next to the layers.
+///
+/// All paths must be canonical. Fails closed (`true`) if any path is not absolute or contains `..`,
+/// if `layer_paths` is empty, or if a layer is not at or beneath `common_base`.
+#[must_use]
+pub fn has_blocking_peer_submount(
+    common_base: &Path,
+    layer_paths: &[&Path],
+    descendants: &[MountSummary],
+) -> bool {
+    if !is_clean_abs(common_base)
+        || layer_paths.is_empty()
+        || !layer_paths
+            .iter()
+            .all(|layer| is_clean_abs(layer) && layer.starts_with(common_base))
+    {
+        return true;
+    }
+    descendants.iter().any(|mount| {
+        let mnt_point = mount.mnt_point.as_path();
+        if !is_clean_abs(mnt_point) {
+            return true;
+        }
+        if !mnt_point.starts_with(common_base) {
+            return false;
+        }
+        let touches_layer = layer_paths
+            .iter()
+            .any(|layer| mnt_point.starts_with(layer) || layer.starts_with(mnt_point));
+        touches_layer || mount.sb_magic != OVERLAYFS_SUPER_MAGIC
     })
 }
 
@@ -297,5 +404,232 @@ mod tests {
                 nosymfollow: true,
             })
         );
+    }
+
+    const ZFS: u64 = 0x2FC1_2FC1;
+    const TMPFS: u64 = 0x0102_1994;
+
+    /// Paths that every helper must refuse, wherever they appear.
+    const UNCLEAN_PATHS: [&str; 4] = ["", "home/alice", "/home/alice/..", "/home/../home/alice/s"];
+
+    fn mount_at(mnt_point: &str, sb_magic: u64) -> MountSummary {
+        MountSummary {
+            sb_magic,
+            mnt_point: PathBuf::from(mnt_point),
+            ..mount(1)
+        }
+    }
+
+    #[test]
+    fn init_path_checks_mounts_between_allow_root_and_common_base() {
+        let check = |mnt_point, magic| {
+            check_init_path_mounts(
+                Path::new("/home"),
+                Path::new("/home/alice/s"),
+                &[mount_at("/home/alice", ZFS), mount_at(mnt_point, magic)],
+            )
+        };
+
+        for mnt_point in ["/home/alice", "/home/alice/s"] {
+            for magic in [EXT4, ZFS] {
+                assert_eq!(check(mnt_point, magic), Ok(()), "{mnt_point} {magic:#x}");
+            }
+            for magic in [FUSE, OVERLAYFS_SUPER_MAGIC] {
+                assert_eq!(
+                    check(mnt_point, magic),
+                    Err(MountPolicyError::DisallowedFilesystem { magic }),
+                    "{mnt_point} {magic:#x}"
+                );
+            }
+        }
+
+        for not_crossed in [
+            "/",
+            "/home",
+            "/home/bob",
+            "/home/ali",
+            "/home/alice2",
+            "/home/alice/s2",
+            "/home/alice/s/sub",
+            "/home2",
+        ] {
+            assert_eq!(check(not_crossed, FUSE), Ok(()), "{not_crossed}");
+        }
+    }
+
+    #[test]
+    fn init_path_crosses_nothing_when_common_base_is_allow_root() {
+        let home = Path::new("/home");
+        assert_eq!(
+            check_init_path_mounts(home, home, &[mount_at("/home", FUSE)]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn init_path_rejects_invalid_paths() {
+        let check = |allow_root: &str, common_base: &str, mnt_point: &str| {
+            check_init_path_mounts(
+                Path::new(allow_root),
+                Path::new(common_base),
+                &[mount_at(mnt_point, EXT4)],
+            )
+        };
+        assert_eq!(check("/home", "/home/alice", "/home/alice"), Ok(()));
+
+        for (allow_root, common_base) in [
+            ("/home", "/var"),
+            ("/home2", "/home/alice"),
+            ("/home", "/home2/alice"),
+        ] {
+            assert_eq!(
+                check(allow_root, common_base, "/home/alice"),
+                Err(MountPolicyError::InvalidPath),
+                "allow_root {allow_root:?}, common_base {common_base:?}"
+            );
+        }
+        // Every path starts with the empty path, so only the cleanliness check catches this.
+        assert_eq!(
+            check("", "/home/alice", "/home/alice"),
+            Err(MountPolicyError::InvalidPath)
+        );
+        for bad in UNCLEAN_PATHS {
+            for (allow_root, common_base, mnt_point) in [
+                (bad, bad, "/home/alice"),
+                ("/", bad, "/home/alice"),
+                ("/home", "/home/alice", bad),
+            ] {
+                assert_eq!(
+                    check(allow_root, common_base, mnt_point),
+                    Err(MountPolicyError::InvalidPath),
+                    "{allow_root:?}, {common_base:?}, {mnt_point:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn init_submount_blocks_at_or_beneath_common_base() {
+        let base = Path::new("/a/b");
+        assert!(!has_blocking_init_submount(base, &[]));
+        for magic in [EXT4, TMPFS, OVERLAYFS_SUPER_MAGIC] {
+            for (mnt_point, expected) in [
+                ("/a/b", true),
+                ("/a/b/c", true),
+                ("/a/b/c/d", true),
+                ("/", false),
+                ("/a", false),
+                ("/a/c", false),
+                ("/a/b2", false),
+                ("/a2", false),
+            ] {
+                let mounts = [mount_at("/z", EXT4), mount_at(mnt_point, magic)];
+                assert_eq!(
+                    has_blocking_init_submount(base, &mounts),
+                    expected,
+                    "{mnt_point} {magic:#x}"
+                );
+            }
+        }
+        for bad in UNCLEAN_PATHS {
+            assert!(has_blocking_init_submount(Path::new(bad), &[]), "{bad:?}");
+            assert!(
+                has_blocking_init_submount(base, &[mount_at(bad, EXT4)]),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_submount_allows_only_sibling_overlayfs_beneath_common_base() {
+        let base = Path::new("/home/alice/overlay");
+        let layers = [
+            Path::new("/home/alice/overlay/l1/diff"),
+            Path::new("/home/alice/overlay/ctr/work"),
+        ];
+        assert!(!has_blocking_peer_submount(base, &layers, &[]));
+
+        // (mount point, blocks if overlayfs, blocks if any other filesystem)
+        for (mnt_point, overlay_blocks, other_blocks) in [
+            // Beside every layer
+            ("/home/alice/overlay/other/merged", false, true),
+            ("/home/alice/overlay/l1/merged", false, true),
+            ("/home/alice/overlay/l1/diff2", false, true),
+            ("/home/alice/overlay/l12/merged", false, true),
+            ("/home/alice/overlay/l", false, true),
+            // At, beneath, or above a layer
+            ("/home/alice/overlay/l1/diff", true, true),
+            ("/home/alice/overlay/l1/diff/sub", true, true),
+            ("/home/alice/overlay/l1", true, true),
+            ("/home/alice/overlay/ctr/work", true, true),
+            ("/home/alice/overlay", true, true),
+            // Outside `common_base`
+            ("/home/alice", false, false),
+            ("/home/alice/overlay2/x", false, false),
+            ("/home/bob", false, false),
+        ] {
+            for (magic, expected) in [
+                (OVERLAYFS_SUPER_MAGIC, overlay_blocks),
+                (TMPFS, other_blocks),
+                (EXT4, other_blocks),
+                (FUSE, other_blocks),
+            ] {
+                let mounts = [mount_at("/z", EXT4), mount_at(mnt_point, magic)];
+                assert_eq!(
+                    has_blocking_peer_submount(base, &layers, &mounts),
+                    expected,
+                    "{mnt_point} {magic:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn peer_submount_handles_common_base_that_is_the_only_layer() {
+        let base = Path::new("/home/alice/l1");
+        for (mnt_point, expected) in [("/home/alice/l1", true), ("/home/alice/l2", false)] {
+            assert_eq!(
+                has_blocking_peer_submount(
+                    base,
+                    &[base],
+                    &[mount_at(mnt_point, OVERLAYFS_SUPER_MAGIC)]
+                ),
+                expected,
+                "{mnt_point}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_submount_fails_closed_on_invalid_paths() {
+        let base = Path::new("/home/alice");
+        let layer = Path::new("/home/alice/l1");
+        assert!(!has_blocking_peer_submount(base, &[layer], &[]));
+
+        assert!(has_blocking_peer_submount(base, &[], &[]));
+        // Every path starts with the empty path, so only the cleanliness check catches this.
+        assert!(has_blocking_peer_submount(Path::new(""), &[layer], &[]));
+        for outside in ["/home", "/home/alice2/l1", "/var"] {
+            assert!(
+                has_blocking_peer_submount(base, &[layer, Path::new(outside)], &[]),
+                "layer {outside:?}"
+            );
+        }
+        for bad in UNCLEAN_PATHS {
+            let bad_path = Path::new(bad);
+            // Using `bad` as its own layer satisfies `starts_with`, so only cleanliness fails.
+            assert!(
+                has_blocking_peer_submount(bad_path, &[bad_path], &[]),
+                "common_base {bad:?}"
+            );
+            assert!(
+                has_blocking_peer_submount(Path::new("/"), &[layer, bad_path], &[]),
+                "layer {bad:?}"
+            );
+            assert!(
+                has_blocking_peer_submount(base, &[layer], &[mount_at(bad, OVERLAYFS_SUPER_MAGIC)]),
+                "mount {bad:?}"
+            );
+        }
     }
 }
