@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -65,6 +65,9 @@ const BACKING_TREE_OPEN_FLAGS: OpenTreeFlags = OpenTreeFlags::OPEN_TREE_CLONE
 /// Symlinks inside the resulting overlay still resolve, since that mount carries its own flags.
 const BACKING_TREE_MOUNT_ATTRS: MountAttrIdmap = MountAttrIdmap::IDMAP_NOSUID_NODEV_NOSYMFOLLOW;
 
+/// Maximum length of a line written by [`write_audit_log_line`], without the final newline.
+const MAX_AUDIT_LOG_BYTES: usize = 512;
+
 /// Disposable per-connection mount worker configured at daemon startup.
 pub struct MountWorker<B: LayerConfigBackend> {
     pub allow_roots: Vec<AllowRoot>,
@@ -77,7 +80,14 @@ pub struct MountWorker<B: LayerConfigBackend> {
 #[derive(Debug)]
 enum WorkerOutcome {
     PeerClosed,
-    Error { errno: Errno, message: String },
+    Error {
+        /// Sent to the peer.
+        errno: Errno,
+        /// Sent to the peer, so it must not reveal anything the peer may not know.
+        message: String,
+        /// What to log instead of `message`, if there is more to say than the peer may know.
+        detail: Option<String>,
+    },
 }
 
 impl WorkerOutcome {
@@ -85,38 +95,104 @@ impl WorkerOutcome {
         Self::Error {
             errno,
             message: message.into(),
+            detail: None,
         }
     }
 
-    /// Replaces the message of an error, keeping its errno.
+    fn err_with_detail(
+        errno: Errno,
+        message: impl Into<String>,
+        detail: impl fmt::Display,
+    ) -> Self {
+        Self::Error {
+            errno,
+            message: message.into(),
+            detail: Some(detail.to_string()),
+        }
+    }
+
+    /// Replaces the message sent to the peer, keeping the errno. The old message is only logged.
     fn with_message(self, message: &str) -> Self {
         match self {
             Self::PeerClosed => Self::PeerClosed,
-            Self::Error { errno, .. } => Self::err(errno, message),
+            Self::Error {
+                errno,
+                message: old,
+                detail,
+            } => Self::err_with_detail(errno, message, detail.unwrap_or(old)),
         }
     }
 }
 
-/// Returns the reply for a request whose backing directories were rejected for any reason.
+/// Converts any error from checking the backing directories to the reply for the peer.
 ///
-/// It is always the same, because the peer could otherwise use the daemon to learn about files and
-/// mounts that it cannot access itself.
-fn backing_dir_rejected() -> WorkerOutcome {
-    WorkerOutcome::err(Errno::PERM, "backing directory rejected")
+/// The reply is always the same, because the peer could otherwise use the daemon to learn about
+/// files and mounts that it cannot access itself. The original error is only logged.
+fn backing_dir_rejected(err: WorkerOutcome) -> WorkerOutcome {
+    const MESSAGE: &str = "backing directory rejected";
+    match err {
+        WorkerOutcome::PeerClosed => WorkerOutcome::err(Errno::PERM, MESSAGE),
+        WorkerOutcome::Error {
+            message, detail, ..
+        } => WorkerOutcome::err_with_detail(Errno::PERM, MESSAGE, detail.unwrap_or(message)),
+    }
 }
 
-/// Returns the reply for a failure to create the overlay, without the backend's diagnostics.
+/// Converts a failure to create the overlay. The backend's diagnostics are only logged.
 fn overlay_mount_failed(err: &MountError) -> WorkerOutcome {
-    WorkerOutcome::err(err.errno(), "overlay mount failed")
+    WorkerOutcome::err_with_detail(err.errno(), "overlay mount failed", err)
 }
 
-/// Returns the reply for a request refused because of `fs.suid_dumpable`.
+/// Converts a refusal because of `fs.suid_dumpable`.
 fn suid_dumpable_refused(err: &StartupError) -> WorkerOutcome {
     let message = match err {
         StartupError::UnsafeSuidDumpable(err) => format!("refusing request: {err}"),
         _ => "refusing request: failed to read fs.suid_dumpable".to_owned(),
     };
-    WorkerOutcome::err(Errno::PERM, message)
+    WorkerOutcome::err_with_detail(Errno::PERM, message, err)
+}
+
+/// What to log about a request besides its error, updated while the request is processed.
+#[derive(Default)]
+struct AuditContext {
+    peer_uid: Option<HostUid>,
+    /// The current step, to tell in which one an error occurred.
+    stage: &'static str,
+}
+
+/// Formats the log line for a rejected request, without a final newline.
+///
+/// `detail` may contain text that the peer controls, such as paths. It is escaped, so the result is
+/// always one line of printable ASCII, and at most `MAX_AUDIT_LOG_BYTES` long. A longer line is cut
+/// and ends in `...`.
+fn format_audit_log_line(
+    peer_uid: Option<HostUid>,
+    errno: Errno,
+    stage: &str,
+    detail: &str,
+) -> String {
+    const CUT_MARK: &str = "...";
+    let peer_uid = peer_uid.map_or_else(|| "unknown".to_owned(), |uid| uid.to_string());
+    let mut line = format!(
+        "idmap-overlayd: request rejected: peer_uid={peer_uid} errno={} stage={} detail=\"{}\"",
+        errno.raw_os_error(),
+        stage.escape_default(),
+        detail.escape_default()
+    );
+    if line.len() > MAX_AUDIT_LOG_BYTES {
+        // Every byte is a character boundary, since all parts are ASCII after escaping.
+        debug_assert!(line.is_ascii());
+        line.truncate(MAX_AUDIT_LOG_BYTES - CUT_MARK.len());
+        line.push_str(CUT_MARK);
+    }
+    line
+}
+
+/// Writes `line` to stderr in a single write, so that lines of concurrent workers do not mix.
+fn write_audit_log_line(mut line: String) {
+    line.push('\n');
+    // There is nowhere to report a failure, and `eprintln!` would panic on it.
+    let _ = io::stderr().write_all(line.as_bytes());
 }
 
 fn compose_error_errno(err: &ComposeError) -> Errno {
@@ -169,14 +245,20 @@ fn read_allowed_ranges<D: HostId>(
         Ok(content) => content,
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => {
-            return Err(WorkerOutcome::err(
+            return Err(WorkerOutcome::err_with_detail(
                 io_err_to_errno(&e),
                 format!("failed to read {kind} file"),
+                format_args!("failed to read '{}': {e}", path.display()),
             ));
         }
     };
-    parse_subid_ranges(uid, username, primary_id, &content)
-        .map_err(|_| WorkerOutcome::err(Errno::PERM, format!("{kind} policy error")))
+    parse_subid_ranges(uid, username, primary_id, &content).map_err(|e| {
+        WorkerOutcome::err_with_detail(
+            Errno::PERM,
+            format!("{kind} policy error"),
+            format_args!("'{}': {e}", path.display()),
+        )
+    })
 }
 
 /// Identity and namespace state of a peer that passed [`authenticate_peer`].
@@ -299,9 +381,9 @@ fn authenticate_peer(cfd: &OwnedFd) -> Result<AuthenticatedPeer, WorkerOutcome> 
         .map_err(|e| WorkerOutcome::err(e, "failed to identify peer mount namespace"))?;
 
     let uid_map = parse_proc_idmap(&uid_map_text)
-        .map_err(|_| WorkerOutcome::err(Errno::INVAL, "invalid peer uid_map"))?;
+        .map_err(|e| WorkerOutcome::err_with_detail(Errno::INVAL, "invalid peer uid_map", e))?;
     let gid_map = parse_proc_idmap(&gid_map_text)
-        .map_err(|_| WorkerOutcome::err(Errno::INVAL, "invalid peer gid_map"))?;
+        .map_err(|e| WorkerOutcome::err_with_detail(Errno::INVAL, "invalid peer gid_map", e))?;
 
     Ok(AuthenticatedPeer {
         uid: cred.uid,
@@ -692,25 +774,34 @@ fn validate_and_prepare_layers_with(
 }
 
 impl<B: LayerConfigBackend> MountWorker<B> {
+    /// Handles the request on `cfd` and returns the overlay mount.
     fn process_request(
         &mut self,
         cfd: &OwnedFd,
         suid_dumpable_path: &Path,
+        audit: &mut AuditContext,
     ) -> Result<OwnedFd, WorkerOutcome> {
+        audit.stage = "setup";
         // Keep unprivileged processes from tracing this worker while it handles untrusted input.
         set_dumpable(false).map_err(|e| WorkerOutcome::err(e, "failed to set up worker"))?;
+
+        // For logging only. Read it now: after entering the peer's user namespace, the kernel would
+        // report the UID as seen from there.
+        audit.peer_uid = peer_cred(cfd).ok().map(|cred| cred.uid);
 
         // 1. Apply bounded receive/send socket timeouts so a stalled client cannot hang us.
         set_socket_timeouts(cfd, self.io_timeout)
             .map_err(|e| WorkerOutcome::err(e, "failed to set up worker"))?;
 
         // 2. Receive wire request + SCM_RIGHTS backing directory FDs.
+        audit.stage = "recv";
         let (payload, recv_fds) = recv_with_fds(cfd, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2)
             .map_err(|e| match e {
                 SockRecvError::PeerClosed => WorkerOutcome::PeerClosed,
                 other => WorkerOutcome::err(other.errno(), other.to_string()),
             })?;
 
+        audit.stage = "decode";
         let req = MountRequestWire::decode(&payload)
             .map_err(|e| WorkerOutcome::err(Errno::INVAL, format!("invalid request wire: {e}")))?;
 
@@ -727,14 +818,18 @@ impl<B: LayerConfigBackend> MountWorker<B> {
 
         // The sysctl may have changed since startup. Check it only after receiving the request:
         // closing the socket with that data unread would reset the connection and lose the reply.
+        audit.stage = "suid_dumpable";
         check_suid_dumpable_at(suid_dumpable_path).map_err(|e| suid_dumpable_refused(&e))?;
 
         // 3. Authenticate peer via SO_PEERCRED + SO_PEERPIDFD (race-free against PID reuse).
+        audit.stage = "auth";
         let peer = authenticate_peer(cfd)?;
 
+        audit.stage = "username";
         let username = lookup_username_by_uid(peer.uid)
             .map_err(|e| WorkerOutcome::err(e, "username lookup failed"))?;
 
+        audit.stage = "subid";
         // Per subuid(5) & subgid(5), BOTH files are keyed strictly by `HostUid(peer.uid)`.
         let username = username.as_deref();
         let allowed_u =
@@ -742,21 +837,39 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         let allowed_g =
             read_allowed_ranges(&self.subgid_path, "subgid", peer.uid, username, peer.gid)?;
 
+        audit.stage = "compose";
         let composed_u = compose_idmap(&peer.uid_map, req.uid_maps(), &allowed_u).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), "uid map composition rejected")
+            WorkerOutcome::err_with_detail(
+                compose_error_errno(&e),
+                "uid map composition rejected",
+                e,
+            )
         })?;
         let composed_g = compose_idmap(&peer.gid_map, req.gid_maps(), &allowed_g).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), "gid map composition rejected")
+            WorkerOutcome::err_with_detail(
+                compose_error_errno(&e),
+                "gid map composition rejected",
+                e,
+            )
         })?;
 
         let worker_puid = choose_worker_pause_id(&peer.uid_map, req.uid_maps()).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), "worker uid selection failed")
+            WorkerOutcome::err_with_detail(
+                compose_error_errno(&e),
+                "worker uid selection failed",
+                e,
+            )
         })?;
         let worker_pgid = choose_worker_pause_id(&peer.gid_map, req.gid_maps()).map_err(|e| {
-            WorkerOutcome::err(compose_error_errno(&e), "worker gid selection failed")
+            WorkerOutcome::err_with_detail(
+                compose_error_errno(&e),
+                "worker gid selection failed",
+                e,
+            )
         })?;
 
         // 4. Validate every received layer FD, compute common_base, enforce allow-root + openat2.
+        audit.stage = "layers";
         let PreparedLayers {
             base_fd,
             layers,
@@ -770,9 +883,10 @@ impl<B: LayerConfigBackend> MountWorker<B> {
             peer.mnt_ns_id,
             &KernelMountInspector,
         )
-        .map_err(|_| backing_dir_rejected())?;
+        .map_err(backing_dir_rejected)?;
 
         // 5. Create throwaway mapping userns `U_map`.
+        audit.stage = "idmap";
         let umap_fd =
             create_mapping_userns(&composed_u.format_proc_map(), &composed_g.format_proc_map())
                 .map_err(|e| WorkerOutcome::err(e, "failed to create mapping user namespace"))?;
@@ -797,6 +911,7 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         self.allow_roots.clear();
 
         // 7. Hand off to LayerConfigBackend (`PrivMount612`) for U1 drop & overlayfs creation.
+        audit.stage = "mount";
         let ovl_mntfd = self
             .backend
             .configure_and_mount(
@@ -870,7 +985,8 @@ impl<B: LayerConfigBackend> MountWorker<B> {
         client_fd: OwnedFd,
         suid_dumpable_path: &Path,
     ) -> i32 {
-        match self.process_request(&client_fd, suid_dumpable_path) {
+        let mut audit = AuditContext::default();
+        match self.process_request(&client_fd, suid_dumpable_path, &mut audit) {
             Ok(ovl_mntfd) => {
                 let Ok(frame) = MountResponseWire::Ok.encode() else {
                     return 1;
@@ -882,11 +998,22 @@ impl<B: LayerConfigBackend> MountWorker<B> {
                 }
             }
             Err(WorkerOutcome::PeerClosed) => 0,
-            Err(WorkerOutcome::Error { errno, message }) => {
+            Err(WorkerOutcome::Error {
+                errno,
+                message,
+                detail,
+            }) => {
                 let resp = MountResponseWire::err_truncated(errno.raw_os_error(), &message);
                 if let Ok(frame) = resp.encode() {
                     let _ = send_with_fds(&client_fd, &frame, &[]);
                 }
+                let detail = detail.as_deref().unwrap_or(&message);
+                write_audit_log_line(format_audit_log_line(
+                    audit.peer_uid,
+                    errno,
+                    audit.stage,
+                    detail,
+                ));
                 1
             }
         }
@@ -920,7 +1047,9 @@ mod tests {
     ///
     /// Handling a connection makes the whole process non-dumpable, which hides `/proc/self` files
     /// from other tests. A helper must return early unless [`in_isolated_process`] is true.
-    fn run_isolated(helper: &str) {
+    ///
+    /// Returns the audit log lines that it wrote.
+    fn run_isolated(helper: &str) -> Vec<String> {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("daemon::worker::tests::{helper}")])
             .args(["--ignored", "--test-threads=1"])
@@ -932,6 +1061,21 @@ mod tests {
             output.status.success() && stdout.contains("1 passed"),
             "{helper} failed: {stdout}"
         );
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("idmap-overlayd: request rejected: "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Returns the start of the audit log line for a request by this process.
+    fn own_audit_line_prefix(errno: Errno, stage: &str) -> String {
+        format!(
+            "idmap-overlayd: request rejected: peer_uid={} errno={} stage={stage} detail=\"",
+            getuid().as_raw(),
+            errno.raw_os_error()
+        )
     }
 
     fn in_isolated_process() -> bool {
@@ -965,7 +1109,16 @@ mod tests {
 
     #[test]
     fn worker_rejects_malformed_wire_frame_and_mismatched_fd_count_with_structured_err() {
-        run_isolated("worker_rejects_malformed_requests_helper");
+        let log = run_isolated("worker_rejects_malformed_requests_helper");
+        // One line per rejected request, and none for the peer that closed its connection.
+        assert_eq!(log.len(), 2, "{log:?}");
+        let prefix = own_audit_line_prefix(Errno::INVAL, "decode");
+        for (line, detail) in log
+            .iter()
+            .zip(["invalid request wire", "expected 1 layer FDs"])
+        {
+            assert!(line.starts_with(&format!("{prefix}{detail}")), "{line}");
+        }
     }
 
     #[test]
@@ -1065,7 +1218,18 @@ mod tests {
 
     #[test]
     fn worker_refuses_queued_request_when_suid_dumpable_is_not_known_safe() {
-        run_isolated("worker_refuses_unsafe_suid_dumpable_helper");
+        let log = run_isolated("worker_refuses_unsafe_suid_dumpable_helper");
+        // The helper makes three requests that are refused for this reason, then two others.
+        assert_eq!(log.len(), 5, "{log:?}");
+        let prefix = own_audit_line_prefix(Errno::PERM, "suid_dumpable");
+        // Unlike the reply, the log has the path.
+        assert!(
+            log[0].starts_with(&format!("{prefix}failed to read \\'/")),
+            "{}",
+            log[0]
+        );
+        assert!(log[1].starts_with(&prefix) && log[2].starts_with(&prefix));
+        assert!(!log[3].contains("suid_dumpable") && !log[4].contains("suid_dumpable"));
     }
 
     #[test]
@@ -1106,7 +1270,15 @@ mod tests {
 
     #[test]
     fn worker_rejects_peer_in_its_own_user_namespace() {
-        run_isolated("worker_rejects_same_userns_helper");
+        let log = run_isolated("worker_rejects_same_userns_helper");
+        if !getuid().is_root() {
+            let prefix = own_audit_line_prefix(Errno::PERM, "auth");
+            let detail = NsBracketError::SameUserNsAsDaemon
+                .to_string()
+                .escape_default()
+                .to_string();
+            assert_eq!(log, [format!("{prefix}{detail}\"")]);
+        }
     }
 
     #[test]
@@ -1129,19 +1301,31 @@ mod tests {
         );
     }
 
-    /// Splits an error reply into its errno and message.
-    fn error_parts(outcome: WorkerOutcome) -> (Errno, String) {
+    /// Splits an error into the errno and message for the peer, and the detail to log.
+    fn error_parts(outcome: WorkerOutcome) -> (Errno, String, Option<String>) {
         match outcome {
-            WorkerOutcome::Error { errno, message } => (errno, message),
+            WorkerOutcome::Error {
+                errno,
+                message,
+                detail,
+            } => (errno, message, detail),
             WorkerOutcome::PeerClosed => panic!("unexpected outcome"),
         }
     }
 
     #[test]
-    fn replies_keep_only_a_fixed_message_and_errno() {
+    fn replies_keep_only_a_fixed_message_and_errno_while_the_log_gets_the_detail() {
+        let detail = "openat2(allow_root, 'alice') failed";
         assert_eq!(
-            error_parts(backing_dir_rejected()),
-            (Errno::PERM, "backing directory rejected".to_owned())
+            error_parts(backing_dir_rejected(WorkerOutcome::err(
+                Errno::NOENT,
+                detail
+            ))),
+            (
+                Errno::PERM,
+                "backing directory rejected".to_owned(),
+                Some(detail.to_owned())
+            )
         );
 
         let mount_err = MountError::with_detail(
@@ -1151,18 +1335,26 @@ mod tests {
         );
         assert_eq!(
             error_parts(overlay_mount_failed(&mount_err)),
-            (Errno::INVAL, "overlay mount failed".to_owned())
+            (
+                Errno::INVAL,
+                "overlay mount failed".to_owned(),
+                Some(mount_err.to_string())
+            )
         );
 
-        let detailed = WorkerOutcome::err(Errno::PERM, "peer effective UID is 1001");
-        assert_eq!(
-            error_parts(detailed.with_message("fixed")),
-            (Errno::PERM, "fixed".to_owned())
-        );
+        let detail = "peer effective UID is 1001";
+        let replaced = WorkerOutcome::err(Errno::PERM, detail).with_message("fixed");
+        let want = (Errno::PERM, "fixed".to_owned(), Some(detail.to_owned()));
+        assert_eq!(error_parts(replaced), want);
+        // Replacing the message again does not lose the original one.
+        let replaced = WorkerOutcome::err(Errno::PERM, detail)
+            .with_message("other")
+            .with_message("fixed");
+        assert_eq!(error_parts(replaced), want);
     }
 
     #[test]
-    fn subid_errors_omit_file_path_and_line_number() {
+    fn subid_errors_reveal_file_path_and_line_number_only_in_the_log() {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("subuid");
         let read = |path: &Path, kind| {
@@ -1177,16 +1369,74 @@ mod tests {
         assert!(read(&file, "subuid").unwrap().contains(HostUid(165_535)));
 
         fs::write(&file, "bob:1:1\nalice:bad:1\n").unwrap();
+        let (errno, message, detail) = error_parts(read(&file, "subuid").unwrap_err());
         assert_eq!(
-            error_parts(read(&file, "subuid").unwrap_err()),
-            (Errno::PERM, "subuid policy error".to_owned())
+            (errno, message.as_str()),
+            (Errno::PERM, "subuid policy error")
         );
+        let detail = detail.unwrap();
+        assert!(
+            detail.starts_with(&format!("'{}': ", file.display())),
+            "{detail}"
+        );
+        assert!(detail.contains("line 2"), "{detail}");
 
         // Reading a directory fails.
+        let (errno, message, detail) = error_parts(read(tmp.path(), "subgid").unwrap_err());
         assert_eq!(
-            error_parts(read(tmp.path(), "subgid").unwrap_err()),
-            (Errno::ISDIR, "failed to read subgid file".to_owned())
+            (errno, message.as_str()),
+            (Errno::ISDIR, "failed to read subgid file")
         );
+        let want = format!("failed to read '{}': ", tmp.path().display());
+        assert!(detail.unwrap().starts_with(&want));
+    }
+
+    #[test]
+    fn audit_log_line_is_one_line_of_escaped_printable_ascii() {
+        assert_eq!(
+            format_audit_log_line(Some(HostUid(1000)), Errno::PERM, "layers", "plain text"),
+            "idmap-overlayd: request rejected: peer_uid=1000 errno=1 stage=layers \
+             detail=\"plain text\""
+        );
+        assert_eq!(
+            format_audit_log_line(None, Errno::INVAL, "recv", ""),
+            "idmap-overlayd: request rejected: peer_uid=unknown errno=22 stage=recv detail=\"\""
+        );
+
+        let hostile = "a\nb\r\nc\td\0e\x07f\x7fg\x1b[31mred\x1b[0m \u{e9} \u{202e} \" stage=x \\";
+        let line = format_audit_log_line(None, Errno::PERM, "s\nt", hostile);
+        assert!(line.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{line:?}");
+        // The quote is escaped, so the peer cannot make up further fields.
+        assert!(
+            line.ends_with(
+                r#"stage=s\nt detail="a\nb\r\nc\td\u{0}e\u{7}f\u{7f}g\u{1b}[31mred\u{1b}[0m \u{e9} \u{202e} \" stage=x \\""#
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn audit_log_line_is_cut_at_the_maximum_length() {
+        let format = |detail: &str| format_audit_log_line(None, Errno::PERM, "layers", detail);
+        let room = MAX_AUDIT_LOG_BYTES - format("").len();
+
+        for len in [room - 1, room] {
+            let line = format(&"a".repeat(len));
+            assert_eq!(line.len(), MAX_AUDIT_LOG_BYTES - (room - len));
+            assert!(line.ends_with("a\""), "{line}");
+        }
+        // The limit applies after escaping, which makes these much longer.
+        for detail in [
+            "a".repeat(room + 1),
+            "\x1b".repeat(room / 6 + 1),
+            "\u{1f600}".repeat(room),
+            "\n".repeat(100_000),
+        ] {
+            let line = format(&detail);
+            assert_eq!(line.len(), MAX_AUDIT_LOG_BYTES);
+            assert!(line.ends_with("..."), "{line}");
+            assert!(line.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{line:?}");
+        }
     }
 
     #[test]
@@ -1226,7 +1476,7 @@ mod tests {
         ] {
             let got = match verify_peer_namespaces(&before, &after, &ns(self_userns)) {
                 Ok(()) => None,
-                Err(WorkerOutcome::Error { errno, message }) => Some((errno, message)),
+                Err(WorkerOutcome::Error { errno, message, .. }) => Some((errno, message)),
                 Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
             };
             assert_eq!(got, want.map(|e| (Errno::PERM, e.to_string())));
@@ -1247,7 +1497,7 @@ mod tests {
         };
         let check = |status: &[u8]| match check_peer_status(status, PEER) {
             Ok(caps) => Ok(caps),
-            Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
+            Err(WorkerOutcome::Error { errno, message, .. }) => Err((errno, message)),
             Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
         };
 
@@ -1560,7 +1810,7 @@ mod tests {
             (0x794C_7630, "0x794c7630"),
             (0xDEAD_BEEF, "0xdeadbeef"),
         ] {
-            let Err(WorkerOutcome::Error { errno, message }) = check(magic) else {
+            let Err(WorkerOutcome::Error { errno, message, .. }) = check(magic) else {
                 panic!("magic {magic:#x} must be rejected");
             };
             assert_eq!(errno, Errno::PERM);
@@ -1618,7 +1868,7 @@ mod tests {
                 PEER_MNT_NS_ID,
                 &inspector,
             ) {
-                Err(WorkerOutcome::Error { errno, message }) => {
+                Err(WorkerOutcome::Error { errno, message, .. }) => {
                     assert_eq!(errno, want_errno, "got: {message}");
                     assert!(message.starts_with(want_message), "got: {message}");
                 }
@@ -1672,7 +1922,7 @@ mod tests {
                 &inspector,
             ) {
                 Ok(_) => Ok(()),
-                Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
+                Err(WorkerOutcome::Error { errno, message, .. }) => Err((errno, message)),
                 Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
             }
         };
@@ -1777,7 +2027,7 @@ mod tests {
                 inspector,
             ) {
                 Ok(prepared) => Ok(prepared.propagated_flags),
-                Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
+                Err(WorkerOutcome::Error { errno, message, .. }) => Err((errno, message)),
                 Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
             }
         }
@@ -1994,7 +2244,7 @@ mod tests {
                 let st = fstat(&fd).unwrap();
                 Ok((st.st_dev, st.st_ino))
             }
-            Err(WorkerOutcome::Error { errno, message }) => Err((errno, message)),
+            Err(WorkerOutcome::Error { errno, message, .. }) => Err((errno, message)),
             Err(WorkerOutcome::PeerClosed) => panic!("unexpected outcome"),
         };
         (result, opened)
@@ -2126,7 +2376,7 @@ mod tests {
                 PEER_MNT_NS_ID,
                 &inspector,
             ) {
-                Err(WorkerOutcome::Error { errno, message }) => {
+                Err(WorkerOutcome::Error { errno, message, .. }) => {
                     assert_eq!(errno, want_errno, "got: {message}");
                     assert!(message.contains(want_message), "got: {message}");
                 }
