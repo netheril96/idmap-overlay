@@ -252,6 +252,20 @@ fn write_all_best_effort(fd: impl AsFd, mut data: &[u8]) {
     }
 }
 
+/// Returns `Errno::INVAL` unless both maps are non-empty and shorter than `page_size` bytes.
+fn validate_map_lengths(
+    uid_map_text: &str,
+    gid_map_text: &str,
+    page_size: usize,
+) -> io::Result<()> {
+    let is_valid = |map: &str| !map.is_empty() && map.len() < page_size;
+    if is_valid(uid_map_text) && is_valid(gid_map_text) {
+        Ok(())
+    } else {
+        Err(Errno::INVAL)
+    }
+}
+
 /// Creates a throwaway mapping user namespace (`U_map`) configured with `uid_map_text` and
 /// `gid_map_text`, returning an `O_RDONLY | O_CLOEXEC` FD to its `/proc/<pid>/ns/user`.
 ///
@@ -260,13 +274,14 @@ fn write_all_best_effort(fd: impl AsFd, mut data: &[u8]) {
 /// except its two synchronization pipe ends, unshares `CLONE_NEWUSER`, signals readiness, blocks
 /// on pipe EOF, and exits via `_exit(0)`. The parent always reaps the helper before returning.
 ///
+/// Returns `Errno::INVAL` without forking if either map is empty or is not shorter than one page,
+/// which is the limit Linux sets on a single write to `uid_map` or `gid_map`.
+///
 /// # Preconditions
 ///
 /// Must be called from a single-threaded process (e.g. a disposable `idmap-overlayd` worker).
 pub fn create_mapping_userns(uid_map_text: &str, gid_map_text: &str) -> io::Result<OwnedFd> {
-    if uid_map_text.is_empty() || gid_map_text.is_empty() {
-        return Err(Errno::INVAL);
-    }
+    validate_map_lengths(uid_map_text, gid_map_text, page_size()?)?;
 
     let parent_pid = getpid();
     let (p2c_read, p2c_write) = pipe_with(PipeFlags::CLOEXEC)?;
@@ -749,21 +764,26 @@ Cpus_allowed_list:\t0-7
         assert_eq!(check_single_threaded(b"Name:\tx\n"), Err(Errno::IO));
     }
 
-    #[test]
-    fn fork_process_refuses_to_fork_while_a_second_thread_is_alive() {
+    /// Runs `f` while a second thread is alive, so that `fork_process` refuses to fork.
+    ///
+    /// `f` must not panic, or the second thread would never be released.
+    fn with_second_thread<T>(f: impl FnOnce() -> T) -> T {
         let barrier = Barrier::new(2);
-        // The scope joins the second thread before the result is asserted.
-        let result = thread::scope(|scope| {
+        thread::scope(|scope| {
             scope.spawn(|| {
                 barrier.wait();
                 barrier.wait();
             });
             barrier.wait();
-            let result = fork_process(|| 0);
+            let result = f();
             barrier.wait();
             result
-        });
+        })
+    }
 
+    #[test]
+    fn fork_process_refuses_to_fork_while_a_second_thread_is_alive() {
+        let result = with_second_thread(|| fork_process(|| 0));
         if let Ok(pid) = result {
             let _ = waitpid(Some(pid), WaitOptions::empty());
         }
@@ -911,5 +931,40 @@ Cpus_allowed_list:\t0-7
             create_mapping_userns("0 1000 1\n", "").unwrap_err(),
             Errno::INVAL
         );
+    }
+
+    #[test]
+    fn validate_map_lengths_requires_non_empty_maps_below_page_size() {
+        let map = |len| "x".repeat(len);
+        for (uid_len, gid_len, expected) in [
+            (1, 1, Ok(())),
+            (4095, 4095, Ok(())),
+            (0, 1, Err(Errno::INVAL)),
+            (1, 0, Err(Errno::INVAL)),
+            (4096, 1, Err(Errno::INVAL)),
+            (1, 4096, Err(Errno::INVAL)),
+            (4097, 1, Err(Errno::INVAL)),
+            (1, 4097, Err(Errno::INVAL)),
+        ] {
+            assert_eq!(
+                validate_map_lengths(&map(uid_len), &map(gid_len), 4096),
+                expected,
+                "uid {uid_len} gid {gid_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_mapping_userns_rejects_page_sized_maps_before_forking() {
+        let valid = "0 1000 1\n";
+        let too_long = "\n".repeat(page_size().unwrap());
+        let longest = &too_long[1..];
+        // With a second thread alive, reaching `fork_process` would return `BUSY` instead.
+        let create = |uid_map: &str, gid_map: &str| {
+            with_second_thread(|| create_mapping_userns(uid_map, gid_map)).map(drop)
+        };
+        assert_eq!(create(&too_long, valid), Err(Errno::INVAL));
+        assert_eq!(create(valid, &too_long), Err(Errno::INVAL));
+        assert_eq!(create(longest, longest), Err(Errno::BUSY));
     }
 }
