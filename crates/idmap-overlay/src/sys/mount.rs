@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd};
 
 pub use rustix::fs::AtFlags;
+use rustix::fs::fstatfs;
 use rustix::io::{self, Errno};
 pub use rustix::mount::{
     FsMountFlags, FsOpenFlags, MountAttrFlags, MountPropagationFlags, MoveMountFlags,
@@ -100,6 +101,20 @@ pub fn mount_setattr_idmap(
     }
 }
 
+/// Returns the superblock magic of the filesystem that `fd` is on (`fstatfs(2)`).
+///
+/// On a FUSE filesystem this can send a request to the FUSE server, which may never answer. Use it
+/// only for descriptors from a trusted source, such as a client checking the mount FD returned by
+/// the daemon. The daemon must inspect descriptors supplied by a peer with
+/// [`statmount`](super::statmount::statmount) instead.
+pub fn fstatfs_magic(fd: impl AsFd) -> io::Result<u64> {
+    let f_type = fstatfs(fd)?.f_type;
+    // `f_type` is a signed `long` on some targets. Converting through the unsigned type of the same
+    // width keeps a 32-bit magic with its top bit set from being sign-extended.
+    let magic = f_type as libc::c_ulong;
+    Ok(magic as u64)
+}
+
 /// Recursively marks the current mount namespace's `/` tree `MS_PRIVATE` (`MS_REC | MS_PRIVATE`)
 /// to prevent propagation to or from parent mount namespaces.
 pub fn make_mount_tree_private() -> io::Result<()> {
@@ -163,8 +178,24 @@ pub fn read_fs_context_log(fsfd: impl AsFd) -> String {
 mod tests {
     use rustix::net::{AddressFamily, SendFlags, SocketFlags, SocketType, send, socketpair};
     use rustix::pipe::{PipeFlags, pipe_with};
+    use tempfile::TempDir;
 
+    use super::super::statmount::{statmount, statx_mnt_id_unique};
     use super::*;
+
+    #[test]
+    fn fstatfs_magic_matches_statmount_and_pipefs() {
+        let tmp = TempDir::new().unwrap();
+        let dir = std::fs::File::open(tmp.path()).unwrap();
+        let magic = fstatfs_magic(&dir).unwrap();
+        assert_ne!(magic, 0);
+        let mount = statmount(statx_mnt_id_unique(&dir).unwrap(), 0).unwrap();
+        assert_eq!(magic, mount.sb_magic);
+
+        // `PIPEFS_MAGIC` from Linux `<linux/magic.h>`.
+        let (pipe_read, _pipe_write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        assert_eq!(fstatfs_magic(&pipe_read), Ok(0x5049_5045));
+    }
 
     #[test]
     fn mount_attr_idmap_always_includes_idmap_flag() {
