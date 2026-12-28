@@ -162,6 +162,8 @@ sudo ./scripts/root_smoke_test.sh <username> [storage-base-dir]
 sudo IDMAP_OVERLAY_SOCKET=/run/idmap-overlayd.sock ./scripts/root_smoke_test.sh <username> [storage-base-dir]
 ```
 
+`storage-base-dir` (default: the user's home directory) must be writable by `<username>`. When the script spawns its own daemon, `/tmp` must not be mounted `noexec`, because the watchdog check runs a program from there.
+
 ## Known Limitations & Scope
 
 - **Idmapped bind mounts (`-v /host/path:/ctr/path:idmap`) are not solved**: `idmap-overlay` only mounts the container's `overlayfs` rootfs via `containers/storage`'s `mount_program` hook. Bind-mount `:idmap` is executed by the OCI runtime (`crun`), which still hits the kernel's rootless `EPERM` gate on host filesystems. In practice, `--userns=keep-id` / `--userns=keep-id:uid=X,gid=Y` already aligns your host UID with the container user for plain `-v` bind mounts (and default rootless mode maps your host UID to container `0`), so `:idmap` is only missed if you need two different container-UID views of the same host UID inside one container.

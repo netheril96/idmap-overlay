@@ -30,21 +30,47 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 
+# Exits unless value $2, described by $1, is a plain decimal number.
+#
+# Bash evaluates the operands of -eq, -ne, and similar operators as arithmetic, which runs commands
+# hidden in them, such as 'PATH[$(cmd)]'. Check every number that comes from another program first.
+require_decimal() {
+    if [[ ! "$2" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        printf 'ERROR: %s is not a decimal number: %q\n' "$1" "$2" >&2
+        exit 1
+    fi
+}
+
+# Exits unless path $2, described by $1, can be written between double quotes in a TOML file.
+require_safe_toml_path() {
+    if [[ "$2" == *[\"\\[:cntrl:]]* ]]; then
+        printf 'ERROR: %s must not contain quotes ("), backslashes, or control characters: %q\n' "$1" "$2" >&2
+        exit 1
+    fi
+}
+
 TARGET_USER="$1"
-TARGET_UID="$(id -u "$TARGET_USER")"
-TARGET_GID="$(id -g "$TARGET_USER")"
-if [[ "$TARGET_UID" -eq 0 ]]; then
-    echo "ERROR: target user '$TARGET_USER' must be a non-root user." >&2
+if [[ -z "$TARGET_USER" || "$TARGET_USER" == -* ]]; then
+    printf 'ERROR: invalid user name: %q\n' "$TARGET_USER" >&2
+    exit 2
+fi
+TARGET_UID="$(id -u -- "$TARGET_USER")"
+TARGET_GID="$(id -g -- "$TARGET_USER")"
+require_decimal "UID of '$TARGET_USER'" "$TARGET_UID"
+require_decimal "GID of '$TARGET_USER'" "$TARGET_GID"
+if [[ "$TARGET_UID" -eq 0 || "$TARGET_GID" -eq 0 ]]; then
+    echo "ERROR: target user '$TARGET_USER' must not be root or have root's group (GID 0) as primary group." >&2
     exit 2
 fi
 
-TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+TARGET_HOME="$(getent passwd -- "$TARGET_USER" | cut -d: -f6)"
 STORAGE_BASE="${2:-$TARGET_HOME}"
 if [[ ! -d "$STORAGE_BASE" ]]; then
     echo "ERROR: storage-base-dir '$STORAGE_BASE' does not exist or is not a directory." >&2
     exit 2
 fi
-STORAGE_BASE="$(realpath "$STORAGE_BASE")"
+STORAGE_BASE="$(realpath -- "$STORAGE_BASE")"
+require_safe_toml_path "storage-base-dir" "$STORAGE_BASE"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -74,6 +100,7 @@ find_bin() {
 
 DAEMON_BIN="$(find_bin "${IDMAP_OVERLAYD_BIN:-}" idmap-overlayd)"
 CLIENT_BIN="$(find_bin "${IDMAP_OVERLAY_CLIENT_BIN:-}" idmap-overlay-client)"
+require_safe_toml_path "path of idmap-overlay-client" "$CLIENT_BIN"
 
 for tool in podman cc tar install runuser setpriv findmnt; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -92,16 +119,15 @@ DAEMON_WORK=""       # root's, 0755
 SPAWNED_DAEMON_PID=""
 SOCK_PATH="${IDMAP_OVERLAY_SOCKET:-}"
 
+# Runs a command as the target user, with only the environment variables set here. The arguments may
+# start with more NAME=VALUE pairs.
 run_as_user() {
     local sock_args=()
     if [[ -n "$SOCK_PATH" ]]; then
         sock_args=(IDMAP_OVERLAY_SOCKET="$SOCK_PATH")
     fi
-    runuser -u "$TARGET_USER" -- env \
-        -u CONTAINER_HOST \
-        -u CONTAINERS_CONF_OVERRIDE \
-        -u STORAGE_DRIVER \
-        -u IDMAP_OVERLAY_SOCKET \
+    runuser -u "$TARGET_USER" -- env -i \
+        PATH="$PATH" \
         HOME="$USER_WORK/home" \
         XDG_CONFIG_HOME="$USER_WORK/xdg_config" \
         XDG_DATA_HOME="$USER_WORK/xdg_data" \
@@ -261,6 +287,7 @@ if [[ "$FS_INFO" == *"grpid"* ]]; then
     echo "    NOTE: backing XFS mount has 'grpid' enabled; new files inherit parent dir GID."
 fi
 
+# require_safe_toml_path has checked CLIENT_BIN and STORAGE_BASE, which USER_WORK starts with.
 write_as_user "$STORAGE_CONF" <<EOF
 [storage]
 driver = "overlay"
@@ -423,6 +450,7 @@ count_overlay_layers() {
         _ "${USER_WORK}/graphroot/overlay"
 }
 LAYERS_BEFORE="$(count_overlay_layers)"
+require_decimal "overlay layer count" "$LAYERS_BEFORE"
 
 PROBE_WRITE_ARGS=(write)
 if [[ "$HAS_GRPID" -eq 1 ]]; then
@@ -444,6 +472,7 @@ for flag in "--userns=keep-id" "--userns=keep-id:uid=1000,gid=1000"; do
 done
 
 LAYERS_AFTER="$(count_overlay_layers)"
+require_decimal "overlay layer count" "$LAYERS_AFTER"
 if [[ "$LAYERS_AFTER" -ne "$LAYERS_BEFORE" ]]; then
     echo "ERROR: overlay layer count grew from $LAYERS_BEFORE to $LAYERS_AFTER (unexpected chowned duplicate layer!)" >&2
     exit 1
@@ -489,7 +518,7 @@ expect_eperm() {
     err="$(run_as_user podman unshare "$CLIENT_BIN" -o "$opts" "$SEC_MNT" 2>&1)"
     local rc=$?
     set -e
-    if [[ "$rc" -ne 1 || "$err" != *"errno 1"* ]]; then
+    if [[ "$rc" -ne 1 || "$err" != *"daemon rejected mount request (errno 1)"* ]]; then
         echo "ERROR: negative check '${label}' expected exit 1 + errno 1 (EPERM), got rc=$rc err='$err'" >&2
         exit 1
     fi
