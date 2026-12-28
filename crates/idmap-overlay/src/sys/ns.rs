@@ -13,10 +13,9 @@ use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::{self, Errno};
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{
-    DumpableBehavior, chdir, getpid, getppid, set_dumpable_behavior,
-    set_parent_process_death_signal,
+    DumpableBehavior, getpid, getppid, set_dumpable_behavior, set_parent_process_death_signal,
 };
-pub use rustix::process::{Pid, Signal, WaitOptions, WaitStatus, waitpid};
+pub use rustix::process::{Pid, Signal, WaitOptions, WaitStatus, chdir, pivot_root, waitpid};
 use rustix::thread::{
     Gid, LinkNameSpaceType, Uid, UnshareFlags, capabilities, move_into_link_name_space,
     set_capabilities, set_keep_capabilities as rustix_set_keep_capabilities, set_thread_groups,
