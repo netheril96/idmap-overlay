@@ -55,6 +55,15 @@ fn main() -> ExitCode {
         }
     };
 
+    // Claim the listener before opening any other FD, so that FD 3 can only be an inherited one.
+    let systemd_fd = match take_systemd_listener_fd() {
+        Ok(fd) => fd,
+        Err(err) => {
+            eprintln!("idmap-overlayd: invalid systemd socket activation: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
     if let Err(err) = check_suid_dumpable_at(Path::new(SUID_DUMPABLE_PATH)) {
         eprintln!("idmap-overlayd: {err}");
         return ExitCode::from(2);
@@ -84,9 +93,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let listener = match take_systemd_listener_fd() {
-        Ok(Some(fd)) => ListenerSocket::Systemd(fd),
-        Ok(None) => {
+    let listener = match systemd_fd {
+        Some(fd) => ListenerSocket::Systemd(fd),
+        None => {
             let Some(sock_path) = cfg.socket.as_deref() else {
                 eprintln!(
                     "idmap-overlayd: neither systemd socket activation (LISTEN_FDS=1) nor --socket <PATH> was supplied"
@@ -103,10 +112,6 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-        }
-        Err(err) => {
-            eprintln!("idmap-overlayd: invalid systemd socket activation: {err}");
-            return ExitCode::from(2);
         }
     };
 
