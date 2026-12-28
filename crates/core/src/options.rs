@@ -8,7 +8,7 @@ use crate::ids::{
     ContainerGid, ContainerId, ContainerUid, MAX_USERNS_EXTENTS, PauseGid, PauseId, PauseUid,
     PodmanMapExtent, RangeError, parse_strict_u32,
 };
-use crate::path_policy::OVERLAY_ESCAPE_CHAR;
+use crate::path_policy::{OVERLAY_ESCAPE_CHAR, PathPolicyError, reject_forbidden_chars};
 
 /// Maximum number of `lowerdir` layers accepted in a single overlay mount request.
 pub const MAX_LOWERS: usize = 128;
@@ -405,6 +405,11 @@ pub enum OptionsError {
     MissingLowerdir,
     /// Empty path segment in `lowerdir=` (leading `:`, trailing `:`, or `::`).
     EmptyLowerSegment,
+    /// A `lowerdir` segment, `upperdir`, or `workdir` path contained a forbidden character.
+    InvalidLayerPath {
+        option: &'static str,
+        source: PathPolicyError,
+    },
     /// `lowerdir=` exceeded `MAX_LOWERS` (128).
     TooManyLowers { count: usize, max: usize },
     /// `ro` was combined with `upperdir` or `workdir`.
@@ -454,6 +459,9 @@ impl fmt::Display for OptionsError {
             Self::UnknownOption(opt) => write!(f, "unsupported -o option: {opt}"),
             Self::MissingLowerdir => write!(f, "missing required lowerdir= option"),
             Self::EmptyLowerSegment => write!(f, "lowerdir= contains an empty path segment"),
+            Self::InvalidLayerPath { option, source } => {
+                write!(f, "invalid {option} path: {source}")
+            }
             Self::TooManyLowers { count, max } => {
                 write!(f, "lowerdir= has {count} layers (max {max})")
             }
@@ -480,6 +488,7 @@ impl fmt::Display for OptionsError {
 impl Error for OptionsError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::InvalidLayerPath { source, .. } => Some(source),
             Self::InvalidMapping { source, .. } => Some(source),
             Self::InvalidIdmapSpec(err) => Some(err),
             _ => None,
@@ -572,7 +581,7 @@ where
 /// Parses Podman `mount_program` CLI arguments (`argv[1..]`, excluding the program name).
 ///
 /// Enforces fail-closed validation on all flags, `-o` options, backslashes, NUL bytes,
-/// layer cardinality, mutually exclusive flags, and `uidmapping`/`gidmapping` syntax & disjointness.
+/// forbidden layer path characters, layer cardinality, mutually exclusive flags, and `uidmapping`/`gidmapping` syntax & disjointness.
 pub fn parse_mount_program_args<S: AsRef<OsStr>>(
     args: &[S],
 ) -> Result<MountProgramCommand, OptionsError> {
@@ -635,6 +644,12 @@ pub fn parse_mount_program_args<S: AsRef<OsStr>>(
     })
 }
 
+fn parse_layer_path(option: &'static str, val: &str) -> Result<PathBuf, OptionsError> {
+    reject_forbidden_chars(val)
+        .map_err(|source| OptionsError::InvalidLayerPath { option, source })?;
+    Ok(PathBuf::from(val))
+}
+
 fn parse_overlay_options(opts: &str) -> Result<(OverlayMountSpec, MappingMode), OptionsError> {
     if opts.is_empty() {
         return Err(OptionsError::EmptyOptions);
@@ -674,7 +689,7 @@ fn parse_overlay_options(opts: &str) -> Result<(OverlayMountSpec, MappingMode), 
                         if seg.is_empty() {
                             return Err(OptionsError::EmptyLowerSegment);
                         }
-                        parsed_lowers.push(PathBuf::from(seg));
+                        parsed_lowers.push(parse_layer_path("lowerdir", seg)?);
                     }
                     if parsed_lowers.len() > MAX_LOWERS {
                         return Err(OptionsError::TooManyLowers {
@@ -691,7 +706,7 @@ fn parse_overlay_options(opts: &str) -> Result<(OverlayMountSpec, MappingMode), 
                     if val.is_empty() {
                         return Err(OptionsError::EmptyOptionValue("upperdir"));
                     }
-                    upper = Some(PathBuf::from(val));
+                    upper = Some(parse_layer_path("upperdir", val)?);
                 }
                 "workdir" => {
                     if work.is_some() {
@@ -700,7 +715,7 @@ fn parse_overlay_options(opts: &str) -> Result<(OverlayMountSpec, MappingMode), 
                     if val.is_empty() {
                         return Err(OptionsError::EmptyOptionValue("workdir"));
                     }
-                    work = Some(PathBuf::from(val));
+                    work = Some(parse_layer_path("workdir", val)?);
                 }
                 "uidmapping" => {
                     if uid_maps.is_some() {
@@ -1008,6 +1023,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejects_control_chars_in_every_layer_path() {
+        for ch in ['\x01', '\t', '\n', '\r', '\x1f', '\x7f'] {
+            let path = format!("/a{ch}b");
+            for (option, opts) in [
+                ("lowerdir", format!("lowerdir={path}")),
+                ("lowerdir", format!("lowerdir=/l1:{path}:/l2")),
+                (
+                    "upperdir",
+                    format!("lowerdir=/l,upperdir={path},workdir=/w"),
+                ),
+                ("workdir", format!("lowerdir=/l,upperdir=/u,workdir={path}")),
+            ] {
+                assert_eq!(
+                    parse_mount_program_args(&["-o", &opts, "/t"]),
+                    Err(OptionsError::InvalidLayerPath {
+                        option,
+                        source: PathPolicyError::ForbiddenChar {
+                            path: path.clone(),
+                            ch
+                        },
+                    }),
+                    "opts {opts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn separators_never_become_part_of_a_layer_path() {
+        // ':' separates lowerdir segments but is forbidden in upperdir and workdir.
+        for (option, opts) in [
+            ("upperdir", "lowerdir=/l,upperdir=/a:b,workdir=/w"),
+            ("workdir", "lowerdir=/l,upperdir=/u,workdir=/a:b"),
+        ] {
+            assert_eq!(
+                parse_mount_program_args(&["-o", opts, "/t"]),
+                Err(OptionsError::InvalidLayerPath {
+                    option,
+                    source: PathPolicyError::ForbiddenChar {
+                        path: "/a:b".to_owned(),
+                        ch: ':'
+                    },
+                }),
+                "opts {opts:?}"
+            );
+        }
+
+        // ',' always ends the option, so the remainder is parsed as an unknown option.
+        for opts in [
+            "lowerdir=/a,b",
+            "lowerdir=/l,upperdir=/a,b,workdir=/w",
+            "lowerdir=/l,upperdir=/u,workdir=/a,b",
+        ] {
+            assert_eq!(
+                parse_mount_program_args(&["-o", opts, "/t"]),
+                Err(OptionsError::UnknownOption("b".to_owned())),
+                "opts {opts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_spaces_and_non_ascii_in_layer_paths() {
+        let cmd = parse_mount_program_args(&[
+            "-o",
+            "lowerdir=/my dir/層:/l 2,upperdir=/ü p,workdir=/w 層",
+            "/t",
+        ])
+        .unwrap();
+        let MountProgramCommand::Mount { spec, .. } = cmd else {
+            panic!("expected Mount");
+        };
+        assert_eq!(
+            spec,
+            OverlayMountSpec::ReadWrite {
+                lowers: NonEmptyVec::new(vec![PathBuf::from("/my dir/層"), PathBuf::from("/l 2")])
+                    .unwrap(),
+                upper: PathBuf::from("/ü p"),
+                work: PathBuf::from("/w 層"),
+                volatile: false,
+            }
+        );
     }
 
     #[test]

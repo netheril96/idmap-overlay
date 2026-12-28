@@ -53,7 +53,8 @@ Rootless Podman creates two nested unprivileged user namespaces on top of `init_
     - Note Podman's verbatim leading `:` quirk (e.g. `uidmapping=:0:1:1001:1001:0:1:1002:1002:64533`), handled explicitly by `parse_podman_mapping`.
     - Up to `MAX_USERNS_EXTENTS = 340` extents per axis.
     - When **neither** `uidmapping` nor `gidmapping` is present (`MappingMode::Direct`), `idmap-overlay-client` takes the **zero-IPC direct fast path** (`src/client/direct.rs`), mounting native kernel `overlayfs` directly inside `U1` without contacting `idmap-overlayd`.
-    - Unsupported options (`context=`, `metacopy=`, `index=`, escaped separators `\,`/`\:`, duplicate keys, etc.) fail closed with exit code `2`.
+    - Unsupported options (`context=`, `metacopy=`, `index=`, duplicate keys, etc.) fail closed with exit code `2`.
+  - **Forbidden characters** also fail closed with exit code `2`: any `\` anywhere in `-o` (including the escaped separators `\,` and `\:`), and any ASCII control character (`0x00..=0x1F`, `0x7F`) in a layer path. `,` and `:` cannot be part of a layer path: `,` always separates options, and `:` separates `lowerdir` entries and is rejected in `upperdir`/`workdir`. For idmapped mounts, `idmap-overlayd` applies the same character rules to the resolved layer paths and returns `EINVAL`.
 
 ### Why `fusermount3 -u` Unmounts Native Kernel `overlayfs` Cleanly
 

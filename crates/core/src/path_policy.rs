@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 
 use crate::options::NonEmptyVec;
 
-/// Escape character that overlayfs strips from layer paths (`ovl_unescape`) before resolving them.
+/// Escape character that overlayfs strips (`ovl_unescape`) from `upperdir`, `workdir` and legacy
+/// `lowerdir` values, so the kernel would open a different path than the one validated here
+/// (`.\.` becomes `..`).
 ///
-/// Because the kernel would open a different path than the one validated here (`.\.` becomes
-/// `..`), any path or `-o` option string containing it is rejected.
+/// `lowerdir+` values are not unescaped, but the character is rejected uniformly in every layer
+/// path and anywhere in `-o`.
 pub(crate) const OVERLAY_ESCAPE_CHAR: char = '\\';
 
 /// Error returned while validating absolute paths, common ancestors, allow-root containment,
@@ -22,8 +24,11 @@ pub enum PathPolicyError {
     InvalidUtf8,
     /// Path contained an embedded NUL byte (`\0`).
     NulByte,
-    /// Path contained a backslash, which overlayfs would unescape into a different path.
+    /// Path contained a backslash, which overlayfs unescapes in `upperdir`, `workdir` and legacy
+    /// `lowerdir` (but not `lowerdir+`). Rejected uniformly in all layer paths.
     Backslash(String),
+    /// Path contained an overlay option separator (`,` or `:`) or an ASCII control character.
+    ForbiddenChar { path: String, ch: char },
     /// Expected an absolute path starting with `/`.
     NotAbsolute(String),
     /// Expected a clean relative path, but received an absolute or empty path.
@@ -47,7 +52,10 @@ impl fmt::Display for PathPolicyError {
             Self::NoAllowRoots => write!(f, "at least one --allow-root must be configured"),
             Self::InvalidUtf8 => write!(f, "path is not valid UTF-8"),
             Self::NulByte => write!(f, "path contains NUL byte"),
-            Self::Backslash(p) => write!(f, "path contains backslash: {p}"),
+            Self::Backslash(p) => write!(f, "path contains backslash: {p:?}"),
+            Self::ForbiddenChar { path, ch } => {
+                write!(f, "path contains forbidden character {ch:?}: {path:?}")
+            }
             Self::NotAbsolute(p) => write!(f, "path is not absolute: {p}"),
             Self::InvalidRelPath(p) => write!(f, "invalid relative path: {p}"),
             Self::EmptyComponent(p) => write!(f, "path contains empty component: {p}"),
@@ -69,8 +77,8 @@ impl fmt::Display for PathPolicyError {
 impl Error for PathPolicyError {}
 
 /// Validated clean relative path: either `"."` or a normalized relative path with no leading `/`,
-/// no trailing `/`, no empty components (`//`), no `.` or `..` components, and no NUL bytes
-/// or backslashes.
+/// no trailing `/`, no empty components (`//`), no `.` or `..` components, and no
+/// backslashes, `,`, `:`, or ASCII control characters (including NUL).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
@@ -176,13 +184,23 @@ impl ValidatedRelativeLayers {
     }
 }
 
-/// Rejects characters that must not appear anywhere in a layer path.
-fn reject_forbidden_chars(s: &str) -> Result<(), PathPolicyError> {
+/// Rejects characters that must not appear anywhere in a layer path: `\`, `,`, `:`, and ASCII
+/// control characters (`0x00..=0x1F` and `0x7F`).
+pub(crate) fn reject_forbidden_chars(s: &str) -> Result<(), PathPolicyError> {
     if s.contains('\0') {
         return Err(PathPolicyError::NulByte);
     }
     if s.contains(OVERLAY_ESCAPE_CHAR) {
         return Err(PathPolicyError::Backslash(s.to_owned()));
+    }
+    if let Some(ch) = s
+        .chars()
+        .find(|c| matches!(c, ',' | ':') || c.is_ascii_control())
+    {
+        return Err(PathPolicyError::ForbiddenChar {
+            path: s.to_owned(),
+            ch,
+        });
     }
     Ok(())
 }
@@ -230,7 +248,8 @@ fn build_abs_path(comps: &[&str]) -> PathBuf {
 /// Computes the deepest common ancestor directory of one or more clean absolute paths.
 ///
 /// - Rejects empty slices, non-absolute paths, and paths containing `.`, `..`, empty
-///   interior components (`//`), NUL bytes, backslashes, or invalid UTF-8.
+///   interior components (`//`), backslashes, `,`, `:`, ASCII control characters, or invalid
+///   UTF-8.
 /// - For a single path (`n == 1`), returns that path itself (normalized without trailing `/`,
 ///   except for root `/`).
 /// - Operates strictly on path components so sibling prefixes (`/a/l1` vs `/a/l10`) resolve
@@ -300,8 +319,8 @@ pub fn match_allow_root(
 /// Computes the clean relative path from `common_base` to `target`.
 ///
 /// Returns `RelPath(".")` when `target == common_base`. Rejects paths outside `common_base`
-/// or paths containing `.`, `..`, empty components, NUL bytes, backslashes, or invalid
-/// UTF-8.
+/// or paths containing `.`, `..`, empty components, backslashes, `,`, `:`, ASCII control
+/// characters, or invalid UTF-8.
 pub fn relative_to_base(common_base: &Path, target: &Path) -> Result<RelPath, PathPolicyError> {
     let base_comps = parse_clean_abs_components(common_base)?;
     let target_comps = parse_clean_abs_components(target)?;
@@ -584,6 +603,84 @@ mod tests {
                 "common_base {bad:?}"
             );
             assert_eq!(relative_to_base(clean, path), Err(err), "target {bad:?}");
+        }
+    }
+
+    const FORBIDDEN_CHARS: [char; 8] = [',', ':', '\x01', '\t', '\n', '\r', '\x1f', '\x7f'];
+
+    #[test]
+    fn rel_path_parse_rejects_separators_and_control_chars() {
+        for ch in FORBIDDEN_CHARS {
+            for bad in [
+                format!("{ch}"),
+                format!("{ch}a"),
+                format!("a{ch}"),
+                format!("a/b{ch}c/d"),
+            ] {
+                assert_eq!(
+                    RelPath::parse(&bad),
+                    Err(PathPolicyError::ForbiddenChar {
+                        path: bad.clone(),
+                        ch
+                    }),
+                    "input {bad:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_path_helpers_reject_separators_and_control_chars_in_every_argument() {
+        let clean = Path::new("/a");
+        for ch in FORBIDDEN_CHARS {
+            let bad = format!("/a/b{ch}c");
+            let path = Path::new(&bad);
+            let err = PathPolicyError::ForbiddenChar {
+                path: bad.clone(),
+                ch,
+            };
+            assert_eq!(
+                compute_common_ancestor(&[clean, path]),
+                Err(err.clone()),
+                "input {bad:?}"
+            );
+            assert_eq!(
+                match_allow_root(path, &[clean]),
+                Err(err.clone()),
+                "common_base {bad:?}"
+            );
+            assert_eq!(
+                match_allow_root(clean, &[path]),
+                Err(err.clone()),
+                "allow_root {bad:?}"
+            );
+            assert_eq!(
+                relative_to_base(path, clean),
+                Err(err.clone()),
+                "common_base {bad:?}"
+            );
+            assert_eq!(relative_to_base(clean, path), Err(err), "target {bad:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_printable_neighbours_of_forbidden_chars_and_non_ascii() {
+        // 0x20 and 0x7E bound the control ranges; '+', '-', '9' and ';' surround ',' and ':'.
+        for ok in ["a b", "a~b", "a+b", "a-b", "a9b", "a;b", "層 1", "\u{80}"] {
+            assert_eq!(RelPath::parse(ok).unwrap().as_str(), ok);
+            let abs = format!("/{ok}");
+            assert_eq!(
+                compute_common_ancestor(&[Path::new(&abs)]).unwrap(),
+                PathBuf::from(&abs)
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_char_errors_do_not_emit_raw_control_chars() {
+        for bad in ["a\nb", "a\\\nb"] {
+            let msg = RelPath::parse(bad).unwrap_err().to_string();
+            assert!(!msg.contains('\n'), "raw newline in {msg:?}");
         }
     }
 }
