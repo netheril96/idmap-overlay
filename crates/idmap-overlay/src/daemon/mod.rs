@@ -50,7 +50,9 @@ pub const MAX_WORKERS_LIMIT: usize = 256;
 pub const DEFAULT_WORKER_TIMEOUT_MS: u64 = 10_000;
 
 /// Default per-socket `SO_RCVTIMEO` / `SO_SNDTIMEO` in milliseconds (`--io-timeout-ms`).
-pub const DEFAULT_IO_TIMEOUT_MS: u64 = 5_000;
+///
+/// Kept short because a client that connects but sends nothing occupies a worker for this long.
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 1_000;
 
 /// Minimum allowed timeout in milliseconds for `--worker-timeout-ms` and `--io-timeout-ms`.
 pub const MIN_TIMEOUT_MS: u64 = 100;
@@ -762,8 +764,8 @@ mod tests {
                 too_short(299, 300),
             ),
             // The default of the other flag counts too.
-            (&["--worker-timeout-ms=5000"], Ok((5000, 5000))),
-            (&["--worker-timeout-ms=4999"], too_short(4999, 5000)),
+            (&["--worker-timeout-ms=1000"], Ok((1000, 1000))),
+            (&["--worker-timeout-ms=999"], too_short(999, 1000)),
             (&["--io-timeout-ms=10000"], Ok((10_000, 10_000))),
             (&["--io-timeout-ms=10001"], too_short(10_000, 10_001)),
         ] {

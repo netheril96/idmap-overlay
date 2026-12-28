@@ -132,7 +132,7 @@ Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap
 
 ### Phase A — Validation & Idmap Attachment (in `init_user_ns`, forked disposable worker)
 
-1. `prctl(PR_SET_DUMPABLE, 0)`, then set `SO_RCVTIMEO` / `SO_SNDTIMEO` (`--io-timeout-ms`, default `5000 ms`) on the accepted client socket `cfd`.
+1. `prctl(PR_SET_DUMPABLE, 0)`, then set `SO_RCVTIMEO` / `SO_SNDTIMEO` (`--io-timeout-ms`, default `1000 ms`) on the accepted client socket `cfd`.
 2. Receive `MountRequestWire` + `SCM_RIGHTS` layer FDs via `recv_with_fds` (`RECV_FD_SLOTS = 253`, `MSG_CMSG_CLOEXEC`, rejecting `MSG_TRUNC`, `MSG_CTRUNC`, and excess FDs with zero FD leaks), decode it, and check the FD count.
    - Then refuse the request (`EPERM`) unless `/proc/sys/fs/suid_dumpable` is `0` or `2`. The daemon also checks this at startup. The worker checks it only after receiving, because closing a socket with unread data would reset the connection and lose the reply.
 3. Authenticate peer via `SO_PEERCRED` + `SO_PEERPIDFD`:
