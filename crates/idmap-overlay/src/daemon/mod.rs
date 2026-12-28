@@ -351,10 +351,21 @@ pub struct AllowRoot {
     pub fd: OwnedFd,
 }
 
-/// Error returned while validating startup filesystem resources (`--allow-root`, `--priv-mp`) or
-/// the host's `fs.suid_dumpable` setting.
+/// Where the daemon gets its listening socket from.
+#[derive(Debug)]
+pub enum ListenerSource {
+    /// Already listening socket passed by systemd.
+    Systemd(OwnedFd),
+    /// Path (`--socket`) at which the daemon must bind its own socket.
+    Bind(PathBuf),
+}
+
+/// Error returned while validating the listener source, startup filesystem resources
+/// (`--allow-root`, `--priv-mp`), or the host's `fs.suid_dumpable` setting.
 #[derive(Debug)]
 pub enum StartupError {
+    ConflictingListeners,
+    MissingListener,
     MissingAllowRoot,
     InvalidAllowRoot { path: PathBuf, reason: String },
     InvalidPrivMp { path: PathBuf, reason: String },
@@ -366,6 +377,14 @@ impl fmt::Display for StartupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `Debug` escapes control characters, which a rejected path may contain.
         match self {
+            Self::ConflictingListeners => write!(
+                f,
+                "both systemd socket activation (LISTEN_FDS=1) and --socket <PATH> were supplied"
+            ),
+            Self::MissingListener => write!(
+                f,
+                "neither systemd socket activation (LISTEN_FDS=1) nor --socket <PATH> was supplied"
+            ),
             Self::MissingAllowRoot => {
                 write!(f, "at least one --allow-root directory is required")
             }
@@ -384,6 +403,19 @@ impl fmt::Display for StartupError {
 }
 
 impl Error for StartupError {}
+
+/// Chooses between the socket passed by systemd and `--socket`, requiring exactly one of them.
+pub fn resolve_listener_source(
+    systemd_fd: Option<OwnedFd>,
+    socket: Option<PathBuf>,
+) -> Result<ListenerSource, StartupError> {
+    match (systemd_fd, socket) {
+        (Some(fd), None) => Ok(ListenerSource::Systemd(fd)),
+        (None, Some(path)) => Ok(ListenerSource::Bind(path)),
+        (Some(_), Some(_)) => Err(StartupError::ConflictingListeners),
+        (None, None) => Err(StartupError::MissingListener),
+    }
+}
 
 /// Checks a canonical `--allow-root` or `--priv-mp` path, returning why it is not acceptable.
 ///
@@ -529,6 +561,7 @@ pub fn check_suid_dumpable_at(path: &Path) -> Result<(), StartupError> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
@@ -735,6 +768,35 @@ mod tests {
             DaemonConfig::parse(&[OsString::from("--allow-root"), bad_utf8]),
             Err(ConfigError::InvalidUtf8)
         );
+    }
+
+    #[test]
+    fn resolve_listener_source_requires_exactly_one_source() {
+        // Any descriptor will do, since the function does not inspect it.
+        let any_fd = || OwnedFd::from(fs::File::open("/dev/null").unwrap());
+        let path = PathBuf::from("/run/custom.sock");
+
+        let fd = any_fd();
+        let raw_fd = fd.as_raw_fd();
+        assert!(matches!(
+            resolve_listener_source(Some(fd), None),
+            Ok(ListenerSource::Systemd(fd)) if fd.as_raw_fd() == raw_fd
+        ));
+        assert!(matches!(
+            resolve_listener_source(None, Some(path.clone())),
+            Ok(ListenerSource::Bind(bind_path)) if bind_path == path
+        ));
+
+        let both = resolve_listener_source(Some(any_fd()), Some(path)).unwrap_err();
+        assert!(matches!(both, StartupError::ConflictingListeners));
+        let neither = resolve_listener_source(None, None).unwrap_err();
+        assert!(matches!(neither, StartupError::MissingListener));
+        for (err, first_word) in [(both, "both"), (neither, "neither")] {
+            let message = err.to_string();
+            assert!(message.starts_with(first_word), "{message}");
+            assert!(message.contains("LISTEN_FDS=1"), "{message}");
+            assert!(message.contains("--socket"), "{message}");
+        }
     }
 
     #[test]

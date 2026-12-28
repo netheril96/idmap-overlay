@@ -12,8 +12,8 @@ use idmap_overlay::daemon::worker::MountWorker;
 use idmap_overlay::daemon::{
     DEFAULT_IO_TIMEOUT_MS, DEFAULT_MAX_WORKERS, DEFAULT_PRIV_MP, DEFAULT_SHUTDOWN_GRACE,
     DEFAULT_SOCKET_MODE, DEFAULT_SUBGID_PATH, DEFAULT_SUBUID_PATH, DEFAULT_WORKER_TIMEOUT_MS,
-    DaemonCommand, DaemonConfig, SUID_DUMPABLE_PATH, check_suid_dumpable_at, open_allow_roots,
-    validate_and_canonicalize_priv_mp,
+    DaemonCommand, DaemonConfig, ListenerSource, SUID_DUMPABLE_PATH, check_suid_dumpable_at,
+    open_allow_roots, resolve_listener_source, validate_and_canonicalize_priv_mp,
 };
 use idmap_overlay::sys::systemd::take_systemd_listener_fd;
 
@@ -23,7 +23,7 @@ fn print_usage() {
          \n\
          Options:\n\
          \x20 --allow-root <DIR>        Allowed backing storage root (required, repeatable)\n\
-         \x20 --socket <PATH>           Unix SEQPACKET socket path (required without systemd LISTEN_FDS)\n\
+         \x20 --socket <PATH>           Unix SEQPACKET socket path (exactly one of this or systemd LISTEN_FDS is required)\n\
          \x20 --priv-mp <DIR>           Private mountpoint directory (default: {DEFAULT_PRIV_MP})\n\
          \x20 --subuid <PATH>           Subordinate UID file (default: {DEFAULT_SUBUID_PATH})\n\
          \x20 --subgid <PATH>           Subordinate GID file (default: {DEFAULT_SUBGID_PATH})\n\
@@ -64,6 +64,14 @@ fn main() -> ExitCode {
         }
     };
 
+    let listener_source = match resolve_listener_source(systemd_fd, cfg.socket) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("idmap-overlayd: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
     if let Err(err) = check_suid_dumpable_at(Path::new(SUID_DUMPABLE_PATH)) {
         eprintln!("idmap-overlayd: {err}");
         return ExitCode::from(2);
@@ -93,16 +101,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let listener = match systemd_fd {
-        Some(fd) => ListenerSocket::Systemd(fd),
-        None => {
-            let Some(sock_path) = cfg.socket.as_deref() else {
-                eprintln!(
-                    "idmap-overlayd: neither systemd socket activation (LISTEN_FDS=1) nor --socket <PATH> was supplied"
-                );
-                return ExitCode::from(2);
-            };
-            match bind_seqpacket_listener(sock_path, cfg.socket_mode) {
+    let listener = match listener_source {
+        ListenerSource::Systemd(fd) => ListenerSocket::Systemd(fd),
+        ListenerSource::Bind(sock_path) => {
+            match bind_seqpacket_listener(&sock_path, cfg.socket_mode) {
                 Ok(l) => l,
                 Err(err) => {
                     eprintln!(
