@@ -1,8 +1,8 @@
 //! Linux namespace, credential, capability, and single-threaded process-lifecycle wrappers.
 //!
 //! Built `rustix`-first (`rustix::thread`, `rustix::process`, `rustix::pipe`), with thin
-//! `rustix`-convention `libc` shims only for `fork`, `_exit`, `close_range`, `getpwuid_r`, and the
-//! pidfd and mount-namespace `ioctl`s.
+//! `rustix`-convention `libc` shims only for `fork`, `_exit`, `close_range`, `getpwuid_r`,
+//! `sysconf`, and the pidfd and mount-namespace `ioctl`s.
 
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
@@ -518,6 +518,24 @@ pub fn has_effective_cap_kill() -> io::Result<bool> {
     Ok(capabilities(None)?.effective.contains(CapabilitySet::KILL))
 }
 
+/// Returns the system memory page size in bytes (`sysconf(_SC_PAGESIZE)`).
+#[allow(unsafe_code)]
+pub fn page_size() -> io::Result<usize> {
+    // SAFETY: `sysconf` takes no pointers and has no preconditions.
+    parse_page_size(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+}
+
+/// Validates a raw `sysconf(_SC_PAGESIZE)` result, returning `Errno::IO` unless it is a positive
+/// power of two.
+///
+/// `errno` is not consulted, because `sysconf` can return `-1` without setting it.
+fn parse_page_size(raw: libc::c_long) -> io::Result<usize> {
+    usize::try_from(raw)
+        .ok()
+        .filter(|size| size.is_power_of_two())
+        .ok_or(Errno::IO)
+}
+
 /// Thread-safe lookup of a login username for `uid` via `getpwuid_r(3)` with an automatically
 /// growing buffer on `ERANGE`.
 ///
@@ -815,6 +833,22 @@ Cpus_allowed_list:\t0-7
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn page_size_is_a_power_of_two_of_at_least_4096() {
+        let size = page_size().unwrap();
+        assert!(size >= 4096 && size.is_power_of_two(), "page size {size}");
+    }
+
+    #[test]
+    fn parse_page_size_accepts_only_positive_powers_of_two() {
+        for (raw, expected) in [(4096, 4096), (16384, 16384), (65536, 65536)] {
+            assert_eq!(parse_page_size(raw), Ok(expected));
+        }
+        for raw in [libc::c_long::MIN, -4096, -1, 0, 3, 4095, 4097] {
+            assert_eq!(parse_page_size(raw), Err(Errno::IO), "raw {raw}");
+        }
     }
 
     #[test]
