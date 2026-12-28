@@ -95,6 +95,18 @@ sudo systemctl restart idmap-overlayd.service
 
 > **Note:** The service runs without `CAP_DAC_OVERRIDE`, which the daemon is not known to need. If mounts fail with permission errors that you suspect are caused by this, restore it by adding `CapabilityBoundingSet=CAP_DAC_OVERRIDE` under `[Service]` in the drop-in. This line adds to the unit's capabilities and does not replace them.
 
+### Hosts with Network-Based User Lookup (NIS, LDAP)
+
+The service has no network access (`PrivateNetwork=yes`) and can only open `AF_UNIX` sockets (`RestrictAddressFamilies=AF_UNIX`). This matters only for looking up the caller's user name through the `passwd` sources in `/etc/nsswitch.conf`. Sources that use `/etc/passwd` or a local socket, such as `nscd` and `sssd`, work as they are. If a source connects to the network directly from the calling process, requests from users known only to that source can be rejected. In that case, add this drop-in with `sudo systemctl edit idmap-overlayd.service`, then restart the service:
+
+```ini
+[Service]
+PrivateNetwork=no
+RestrictAddressFamilies=AF_INET AF_INET6
+```
+
+`AF_UNIX` stays allowed, because the second line adds to the unit's list. Subordinate IDs are still read only from local files (see [Known Limitations](#known-limitations--scope)).
+
 ## Configure Rootless Podman
 
 In `~/.config/containers/storage.conf`:

@@ -62,6 +62,17 @@ SystemCallArchitectures=native
 SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
 KeyringMode=private
 
+# The daemon itself only uses AF_UNIX. The user name lookup may load NSS "passwd" plugins, which
+# also work if they use /etc/passwd or a local socket (such as nscd or sssd). If a plugin connects
+# to the network directly (such as NIS, or LDAP without a local daemon), add a systemd drop-in:
+#   sudo systemctl edit idmap-overlayd.service
+#   [Service]
+#   PrivateNetwork=no
+#   RestrictAddressFamilies=AF_INET AF_INET6
+# The second line adds to the families allowed here, so AF_UNIX stays allowed.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+
 # 1 supervisor + 2 processes (worker and helper) for each of up to 256 --max-workers, plus margin.
 TasksMax=520
 MemoryMax=128M
