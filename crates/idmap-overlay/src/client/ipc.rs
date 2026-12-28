@@ -8,6 +8,7 @@ use std::fs;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
+use idmap_overlay_core::mount_policy::OVERLAYFS_SUPER_MAGIC;
 use idmap_overlay_core::options::{IdmapSpec, OverlayMountSpec};
 use idmap_overlay_core::proto::{
     MAX_RESPONSE_WIRE_BYTES, MountRequestWire, MountResponseWire, WireOverlayMode,
@@ -18,7 +19,7 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connec
 use rustix::process::geteuid;
 
 use crate::client::{ClientConfig, ClientError, whiteout};
-use crate::sys::mount::{MoveMountFlags, move_mount};
+use crate::sys::mount::{MoveMountFlags, fstatfs_magic, move_mount};
 use crate::sys::openat2::{OverflowUidPolicy, open_dir_opath, validate_safe_dir_chain};
 use crate::sys::sock::{recv_with_fds, send_with_fds, set_socket_timeouts, split_socket_path};
 
@@ -179,6 +180,24 @@ pub(crate) fn request_mount_fd(
     }
 }
 
+/// Checks that `fd`, received from the daemon, is on an `overlayfs`, so that no other kind of file
+/// or mount is attached as the container's root filesystem.
+fn verify_overlay_mount_fd(fd: BorrowedFd<'_>) -> Result<(), ClientError> {
+    let magic = fstatfs_magic(fd)
+        .map_err(|e| ClientError::Runtime(format!("fstatfs(ovl_mntfd) failed: {e}")))?;
+    check_overlay_magic(magic)
+}
+
+fn check_overlay_magic(magic: u64) -> Result<(), ClientError> {
+    if magic == OVERLAYFS_SUPER_MAGIC {
+        Ok(())
+    } else {
+        Err(ClientError::Runtime(format!(
+            "protocol error: daemon returned an FD that is not on overlayfs (magic {magic:#x})"
+        )))
+    }
+}
+
 /// Requests an idmapped `overlayfs` mount FD from `idmap-overlayd` and attaches it onto `target`.
 pub fn mount_via_daemon(
     spec: &OverlayMountSpec,
@@ -187,6 +206,7 @@ pub fn mount_via_daemon(
     cfg: &ClientConfig,
 ) -> Result<(), ClientError> {
     let ovl_mntfd = request_mount_fd(spec, idmap_spec, cfg)?;
+    verify_overlay_mount_fd(ovl_mntfd.as_fd())?;
 
     move_mount(
         &ovl_mntfd,
@@ -504,6 +524,57 @@ mod tests {
             resolve_trusted_socket_addr(&tmp.path().join("link/d.sock")),
             Ok(SocketAddrUnix::new(canonical).unwrap())
         );
+    }
+
+    #[test]
+    fn overlay_magic_is_the_only_accepted_one() {
+        // `OVERLAYFS_SUPER_MAGIC` from Linux `<linux/magic.h>`.
+        assert_eq!(check_overlay_magic(0x794c_7630), Ok(()));
+        for magic in [0, 0x794c_762f, 0x794c_7631, 0xffff_ffff_794c_7630] {
+            let err = check_overlay_magic(magic).unwrap_err();
+            assert_eq!(err.exit_code(), 1);
+            assert!(err.to_string().contains(&format!("{magic:#x}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn verify_overlay_mount_fd_rejects_pipe_and_other_filesystem() {
+        let (pipe, _w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let proc_dir = open_dir_opath("/proc").unwrap();
+        // `PIPEFS_MAGIC` and `PROC_SUPER_MAGIC` from Linux `<linux/magic.h>`.
+        for (fd, magic) in [(pipe, "(magic 0x50495045)"), (proc_dir, "(magic 0x9fa0)")] {
+            let err = verify_overlay_mount_fd(fd.as_fd()).unwrap_err();
+            assert!(err.to_string().contains(magic), "{err}");
+        }
+    }
+
+    #[test]
+    fn mount_via_daemon_verifies_fd_before_attaching_it() {
+        let tmp = private_temp_dir();
+        let layer = tmp.path().join("layer");
+        fs::create_dir(&layer).unwrap();
+        let socket_path = tmp.path().join("d.sock");
+        let listener = bind_mock_server(&socket_path);
+        let server = thread::spawn(move || {
+            let conn = accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
+            let _ = recv_with_fds(&conn, MAX_REQUEST_WIRE_BYTES, MAX_LOWERS + 2).unwrap();
+            let proc_dir = open_dir_opath("/proc").unwrap();
+            let ok = MountResponseWire::Ok.encode().unwrap();
+            send_with_fds(&conn, &ok, &[proc_dir.as_fd()]).unwrap();
+        });
+
+        let spec = OverlayMountSpec::ReadOnly {
+            lowers: NonEmptyVec::singleton(layer),
+        };
+        let cfg = ClientConfig {
+            socket_path,
+            io_timeout: Duration::from_secs(2),
+        };
+        // The target does not exist, so `move_mount` would fail with another error.
+        let target = tmp.path().join("missing");
+        let err = mount_via_daemon(&spec, &sample_idmap_spec(), &target, &cfg).unwrap_err();
+        assert!(err.to_string().contains("not on overlayfs"), "{err}");
+        server.join().unwrap();
     }
 
     #[test]
