@@ -19,7 +19,7 @@ use std::time::Duration;
 use idmap_overlay::daemon::supervisor::{
     ListenerSocket, SupervisorOptions, SupervisorStats, bind_seqpacket_listener, run_supervisor,
 };
-use idmap_overlay::sys::ns::{ForkResult, exit_immediately, fork_process};
+use idmap_overlay::sys::ns::fork_process;
 use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, send_with_fds, set_socket_timeouts};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{self, Errno};
@@ -27,7 +27,10 @@ use rustix::net::{
     AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
 };
 use rustix::pipe::{PipeFlags, pipe_with};
-use rustix::process::{Pid, Signal, WaitOptions, getpid, kill_process, waitpid};
+use rustix::process::{
+    Pid, Resource, Rlimit, Signal, WaitOptions, WaitStatus, getpid, getrlimit, getuid,
+    kill_process, setrlimit, waitpid,
+};
 use tempfile::TempDir;
 
 fn read_exact(fd: impl AsFd, buf: &mut [u8]) {
@@ -91,21 +94,108 @@ fn connect_seqpacket(sock_path: &Path) -> OwnedFd {
     fd
 }
 
-fn wait_child_success(pid: Pid) {
+fn wait_child(pid: Pid) -> WaitStatus {
     loop {
         match waitpid(Some(pid), WaitOptions::empty()) {
-            Ok(Some((_, status))) => {
-                assert!(
-                    status.exited() && status.exit_status() == Some(0),
-                    "supervisor child exited abnormally: {status:?}"
-                );
-                return;
-            }
+            Ok(Some((_, status))) => return status,
             Ok(None) => panic!("blocking waitpid returned None"),
             Err(Errno::INTR) => continue,
             Err(e) => panic!("waitpid failed: {e}"),
         }
     }
+}
+
+fn wait_child_success(pid: Pid) {
+    let status = wait_child(pid);
+    assert!(
+        status.exited() && status.exit_status() == Some(0),
+        "supervisor child exited abnormally: {status:?}"
+    );
+}
+
+struct RemoveFileOnDrop<'a>(&'a Path);
+
+impl Drop for RemoveFileOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+    }
+}
+
+fn test_fork_process_confines_child_to_closure() {
+    let tmp = TempDir::new().unwrap();
+    let marker = tmp.path().join("parent-guard");
+    fs::write(&marker, b"").unwrap();
+    let parent_guard = RemoveFileOnDrop(&marker);
+
+    let panicking = fork_process(|| {
+        std::panic::set_hook(Box::new(|_| {}));
+        panic!("simulated child panic");
+    })
+    .unwrap();
+    assert_eq!(wait_child(panicking).exit_status(), Some(127));
+    assert!(
+        marker.exists(),
+        "child panic unwound into the parent's frame"
+    );
+
+    let (r, w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    let returning = fork_process(move || {
+        write_all(&w, b"C");
+        42
+    })
+    .unwrap();
+    assert_eq!(wait_child(returning).exit_status(), Some(42));
+    assert!(marker.exists(), "child ran the parent's destructors");
+
+    // One byte, then EOF: only the child ran the closure, and the parent's copy of `w` is closed.
+    let mut buf = [0u8; 8];
+    assert_eq!(io::read(&r, &mut buf), Ok(1));
+    assert_eq!(io::read(&r, &mut buf), Ok(0));
+
+    drop(parent_guard);
+    assert!(!marker.exists());
+}
+
+/// Overwrites `errno` with `ENOENT` and removes its file when dropped.
+struct ClobberErrnoOnDrop<'a>(&'a Path);
+
+impl Drop for ClobberErrnoOnDrop<'_> {
+    fn drop(&mut self) {
+        fs::remove_file(self.0).unwrap();
+        fs::remove_file(self.0).unwrap_err();
+    }
+}
+
+fn test_fork_process_failure_drops_closure_and_keeps_fork_errno() {
+    if getuid().is_root() {
+        eprintln!("supervisor_seam: skipping fork failure test (RLIMIT_NPROC does not bind root)");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let marker = tmp.path().join("closure-capture");
+    fs::write(&marker, b"").unwrap();
+    let capture = ClobberErrnoOnDrop(&marker);
+
+    let saved = getrlimit(Resource::Nproc);
+    setrlimit(
+        Resource::Nproc,
+        Rlimit {
+            current: Some(0),
+            maximum: saved.maximum,
+        },
+    )
+    .unwrap();
+    let result = fork_process(move || {
+        let _capture = capture;
+        0
+    });
+    setrlimit(Resource::Nproc, saved).unwrap();
+
+    if let Ok(pid) = result {
+        wait_child(pid);
+    }
+    assert_eq!(result, Err(Errno::AGAIN));
+    assert!(!marker.exists(), "failed fork must drop the closure");
 }
 
 fn test_backpressure_max_workers_saturation() {
@@ -117,29 +207,28 @@ fn test_backpressure_max_workers_saturation() {
     let (release_r, release_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
     let (stats_r, stats_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
 
-    let sup_pid = match fork_process().unwrap() {
-        ForkResult::Child => {
-            drop((entered_r, release_w, stats_r));
-            let opts = SupervisorOptions {
-                max_workers: 2,
-                worker_timeout: Duration::from_secs(5),
-                shutdown_grace: Duration::from_secs(2),
-            };
-            let mut handler = |cfd: OwnedFd| -> i32 {
-                write_all(&entered_w, b"E");
-                let mut token = [0u8; 1];
-                read_exact(&release_r, &mut token);
-                send_with_fds(&cfd, b"ok", &[]).unwrap();
-                0
-            };
-            let stats = run_supervisor(listener, opts, &mut handler).unwrap();
-            write_all(&stats_w, &encode_stats(stats));
-            exit_immediately(0);
-        }
-        ForkResult::Parent(pid) => pid,
-    };
-
-    drop((listener, entered_w, release_r, stats_w));
+    let mut parent_ends = Some((entered_r, release_w, stats_r));
+    let sup_pid = fork_process(|| {
+        let (entered_w, release_r, stats_w) = (entered_w, release_r, stats_w);
+        drop(parent_ends.take());
+        let opts = SupervisorOptions {
+            max_workers: 2,
+            worker_timeout: Duration::from_secs(5),
+            shutdown_grace: Duration::from_secs(2),
+        };
+        let mut handler = |cfd: OwnedFd| -> i32 {
+            write_all(&entered_w, b"E");
+            let mut token = [0u8; 1];
+            read_exact(&release_r, &mut token);
+            send_with_fds(&cfd, b"ok", &[]).unwrap();
+            0
+        };
+        let stats = run_supervisor(listener, opts, &mut handler).unwrap();
+        write_all(&stats_w, &encode_stats(stats));
+        0
+    })
+    .unwrap();
+    let (entered_r, release_w, stats_r) = parent_ends.unwrap();
 
     // Connect 3 clients while max_workers = 2.
     let c1 = connect_seqpacket(&sock_path);
@@ -201,26 +290,25 @@ fn test_sigchld_coalescing_and_zero_zombies() {
     let listener = bind_seqpacket_listener(&sock_path, 0o600).unwrap();
     let (stats_r, stats_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
 
-    let sup_pid = match fork_process().unwrap() {
-        ForkResult::Child => {
-            drop(stats_r);
-            let opts = SupervisorOptions {
-                max_workers: 8,
-                worker_timeout: Duration::from_secs(5),
-                shutdown_grace: Duration::from_secs(2),
-            };
-            let mut handler = |cfd: OwnedFd| -> i32 {
-                send_with_fds(&cfd, b"fast", &[]).unwrap();
-                0
-            };
-            let stats = run_supervisor(listener, opts, &mut handler).unwrap();
-            write_all(&stats_w, &encode_stats(stats));
-            exit_immediately(0);
-        }
-        ForkResult::Parent(pid) => pid,
-    };
-
-    drop((listener, stats_w));
+    let mut parent_end = Some(stats_r);
+    let sup_pid = fork_process(|| {
+        let stats_w = stats_w;
+        drop(parent_end.take());
+        let opts = SupervisorOptions {
+            max_workers: 8,
+            worker_timeout: Duration::from_secs(5),
+            shutdown_grace: Duration::from_secs(2),
+        };
+        let mut handler = |cfd: OwnedFd| -> i32 {
+            send_with_fds(&cfd, b"fast", &[]).unwrap();
+            0
+        };
+        let stats = run_supervisor(listener, opts, &mut handler).unwrap();
+        write_all(&stats_w, &encode_stats(stats));
+        0
+    })
+    .unwrap();
+    let stats_r = parent_end.unwrap();
 
     // Burst 3 waves of 8 concurrent connections (24 total) to trigger SIGCHLD coalescing.
     for _wave in 0..3 {
@@ -253,36 +341,35 @@ fn test_stalled_worker_sigkill_watchdog() {
     let (never_close_r, _never_close_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
     let (stats_r, stats_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
 
-    let sup_pid = match fork_process().unwrap() {
-        ForkResult::Child => {
-            drop((stalled_pid_r, _never_close_w, stats_r));
-            let opts = SupervisorOptions {
-                max_workers: 1,
-                worker_timeout: Duration::from_millis(150),
-                shutdown_grace: Duration::from_secs(2),
-            };
-            let mut handler = |cfd: OwnedFd| -> i32 {
-                let (req, _) = recv_with_fds(&cfd, 64, 0).unwrap();
-                if req == b"stall" {
-                    let my_pid = getpid().as_raw_nonzero().get();
-                    write_all(&stalled_pid_w, &my_pid.to_le_bytes());
-                    // Block forever until supervisor's monotonic watchdog sends SIGKILL.
-                    let mut buf = [0u8; 1];
-                    let _ = io::read(&never_close_r, &mut buf);
-                    0
-                } else {
-                    send_with_fds(&cfd, b"pong", &[]).unwrap();
-                    0
-                }
-            };
-            let stats = run_supervisor(listener, opts, &mut handler).unwrap();
-            write_all(&stats_w, &encode_stats(stats));
-            exit_immediately(0);
-        }
-        ForkResult::Parent(pid) => pid,
-    };
-
-    drop((listener, stalled_pid_w, never_close_r, stats_w));
+    let mut parent_ends = Some((stalled_pid_r, _never_close_w, stats_r));
+    let sup_pid = fork_process(|| {
+        let (stalled_pid_w, never_close_r, stats_w) = (stalled_pid_w, never_close_r, stats_w);
+        drop(parent_ends.take());
+        let opts = SupervisorOptions {
+            max_workers: 1,
+            worker_timeout: Duration::from_millis(150),
+            shutdown_grace: Duration::from_secs(2),
+        };
+        let mut handler = |cfd: OwnedFd| -> i32 {
+            let (req, _) = recv_with_fds(&cfd, 64, 0).unwrap();
+            if req == b"stall" {
+                let my_pid = getpid().as_raw_nonzero().get();
+                write_all(&stalled_pid_w, &my_pid.to_le_bytes());
+                // Block forever until supervisor's monotonic watchdog sends SIGKILL.
+                let mut buf = [0u8; 1];
+                let _ = io::read(&never_close_r, &mut buf);
+                0
+            } else {
+                send_with_fds(&cfd, b"pong", &[]).unwrap();
+                0
+            }
+        };
+        let stats = run_supervisor(listener, opts, &mut handler).unwrap();
+        write_all(&stats_w, &encode_stats(stats));
+        0
+    })
+    .unwrap();
+    let (stalled_pid_r, _never_close_w, stats_r) = parent_ends.unwrap();
 
     // Launch stalled worker.
     let c_stall = connect_seqpacket(&sock_path);
@@ -320,32 +407,29 @@ fn test_stalled_worker_sigkill_watchdog() {
 fn test_graceful_shutdown_sigterm_and_panic_isolation() {
     let tmp = TempDir::new().unwrap();
 
-    // Case A: Self-bound socket is unlinked on SIGTERM, and worker panic is isolated via catch_unwind.
+    // Case A: Self-bound socket is unlinked on SIGTERM, and a worker panic stays in the worker.
     let bound_path = tmp.path().join("bound.sock");
     let bound_listener = bind_seqpacket_listener(&bound_path, 0o600).unwrap();
 
-    let sup_bound = match fork_process().unwrap() {
-        ForkResult::Child => {
-            let opts = SupervisorOptions {
-                max_workers: 2,
-                worker_timeout: Duration::from_secs(5),
-                shutdown_grace: Duration::from_secs(2),
-            };
-            let mut handler = |cfd: OwnedFd| -> i32 {
-                let (req, _) = recv_with_fds(&cfd, 64, 0).unwrap();
-                if req == b"panic" {
-                    std::panic::set_hook(Box::new(|_| {}));
-                    panic!("simulated worker panic");
-                }
-                send_with_fds(&cfd, b"ready", &[]).unwrap();
-                0
-            };
-            let _ = run_supervisor(bound_listener, opts, &mut handler).unwrap();
-            exit_immediately(0);
-        }
-        ForkResult::Parent(pid) => pid,
-    };
-    drop(bound_listener);
+    let sup_bound = fork_process(|| {
+        let opts = SupervisorOptions {
+            max_workers: 2,
+            worker_timeout: Duration::from_secs(5),
+            shutdown_grace: Duration::from_secs(2),
+        };
+        let mut handler = |cfd: OwnedFd| -> i32 {
+            let (req, _) = recv_with_fds(&cfd, 64, 0).unwrap();
+            if req == b"panic" {
+                std::panic::set_hook(Box::new(|_| {}));
+                panic!("simulated worker panic");
+            }
+            send_with_fds(&cfd, b"ready", &[]).unwrap();
+            0
+        };
+        let _ = run_supervisor(bound_listener, opts, &mut handler).unwrap();
+        0
+    })
+    .unwrap();
 
     // Panic in worker 1 must not harm supervisor; worker 2 still succeeds immediately.
     let c_panic = connect_seqpacket(&bound_path);
@@ -380,23 +464,20 @@ fn test_graceful_shutdown_sigterm_and_panic_isolation() {
     listen(&sd_fd, 16).unwrap();
     let sd_listener = ListenerSocket::Systemd(sd_fd);
 
-    let sup_sd = match fork_process().unwrap() {
-        ForkResult::Child => {
-            let opts = SupervisorOptions {
-                max_workers: 2,
-                worker_timeout: Duration::from_secs(5),
-                shutdown_grace: Duration::from_secs(2),
-            };
-            let mut handler = |cfd: OwnedFd| -> i32 {
-                send_with_fds(&cfd, b"sd-ok", &[]).unwrap();
-                0
-            };
-            let _ = run_supervisor(sd_listener, opts, &mut handler).unwrap();
-            exit_immediately(0);
-        }
-        ForkResult::Parent(pid) => pid,
-    };
-    drop(sd_listener);
+    let sup_sd = fork_process(|| {
+        let opts = SupervisorOptions {
+            max_workers: 2,
+            worker_timeout: Duration::from_secs(5),
+            shutdown_grace: Duration::from_secs(2),
+        };
+        let mut handler = |cfd: OwnedFd| -> i32 {
+            send_with_fds(&cfd, b"sd-ok", &[]).unwrap();
+            0
+        };
+        let _ = run_supervisor(sd_listener, opts, &mut handler).unwrap();
+        0
+    })
+    .unwrap();
 
     let c_sd = connect_seqpacket(&sd_path);
     assert_eq!(recv_with_fds(&c_sd, 64, 0).unwrap().0, b"sd-ok");
@@ -551,11 +632,13 @@ fn test_daemon_binary_cli_fail_fast() {
 }
 
 fn main() {
+    test_fork_process_confines_child_to_closure();
+    test_fork_process_failure_drops_closure_and_keeps_fork_errno();
     test_bind_seqpacket_listener_modes_stale_unlink_and_umask_restore();
     test_backpressure_max_workers_saturation();
     test_sigchld_coalescing_and_zero_zombies();
     test_stalled_worker_sigkill_watchdog();
     test_graceful_shutdown_sigterm_and_panic_isolation();
     test_daemon_binary_cli_fail_fast();
-    println!("supervisor_seam: all 6 single-threaded supervisor/daemon tests passed");
+    println!("supervisor_seam: all 8 single-threaded supervisor/daemon tests passed");
 }

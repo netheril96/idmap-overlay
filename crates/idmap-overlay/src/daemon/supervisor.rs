@@ -15,7 +15,7 @@ use rustix::net::{
 };
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, umask, waitpid};
 
-use crate::sys::ns::{ForkResult, exit_immediately, fork_process};
+use crate::sys::ns::fork_process;
 use crate::sys::sock::{SignalFd, ignore_sigpipe, reset_signals_for_worker};
 
 const LISTEN_BACKLOG: i32 = 64;
@@ -136,9 +136,9 @@ pub struct SupervisorStats {
 /// Narrow seam invoked inside each disposable forked worker process.
 ///
 /// The supervisor invokes `handle_connection` strictly inside the forked child (after closing
-/// supervisor FDs and resetting signal state), wraps it in `catch_unwind`, and terminates the
-/// child unconditionally via [`exit_immediately`]. Taking `&mut self` lets production workers
-/// drop owned privileged FDs (such as `allow_root_fds`) inside the child before calling `setns`.
+/// supervisor FDs and resetting signal state). [`fork_process`] then terminates the child with the
+/// returned code, or `127` on panic. Taking `&mut self` lets production workers drop owned
+/// privileged FDs (such as `allow_root_fds`) inside the child before calling `setns`.
 pub trait WorkerHandler {
     fn handle_connection(&mut self, client_fd: OwnedFd) -> i32;
 }
@@ -310,7 +310,9 @@ pub fn run_supervisor(
 
     let mut unlink_guard = BoundSocketGuard(listener.bound_path().map(Path::to_path_buf));
     ignore_sigpipe()?;
-    let signal_fd = SignalFd::new_supervisor()?;
+    // Each forked worker takes and closes these two FDs. The parent always keeps them.
+    let mut signal_fd = Some(SignalFd::new_supervisor()?);
+    let mut listener = Some(listener);
 
     let mut active_workers: Vec<ActiveWorker> = Vec::with_capacity(opts.max_workers);
     let mut stats = SupervisorStats::default();
@@ -318,6 +320,9 @@ pub fn run_supervisor(
     let mut shutdown_deadline: Option<Instant> = None;
 
     loop {
+        let (Some(signals), Some(listen_socket)) = (&signal_fd, &listener) else {
+            return Err(Errno::BADF);
+        };
         reap_exited_workers(&mut active_workers, &mut stats)?;
 
         let now = Instant::now();
@@ -343,17 +348,16 @@ pub fn run_supervisor(
         // Omit `listen_fd` from `poll()` while saturated (`active_workers.len() >= max_workers`)
         // to avoid level-triggered POLLIN busy-spin and apply clean kernel listen-backlog pressure.
         let poll_listen_fd = if !shutting_down && active_workers.len() < opts.max_workers {
-            Some(listener.as_fd())
+            Some(listen_socket.as_fd())
         } else {
             None
         };
 
         stats.poll_iterations += 1;
-        let (sig_ready, listen_ready) =
-            poll_supervisor(signal_fd.as_fd(), poll_listen_fd, timeout)?;
+        let (sig_ready, listen_ready) = poll_supervisor(signals.as_fd(), poll_listen_fd, timeout)?;
 
         if sig_ready {
-            for sig in signal_fd.drain_signals()? {
+            for sig in signals.drain_signals()? {
                 match sig {
                     Signal::CHILD => {
                         reap_exited_workers(&mut active_workers, &mut stats)?;
@@ -368,39 +372,34 @@ pub fn run_supervisor(
         }
 
         if listen_ready && !shutting_down {
-            while active_workers.len() < opts.max_workers {
+            while active_workers.len() < opts.max_workers
+                && let Some(listen_socket) = &listener
+            {
                 // Explicitly omit SOCK_NONBLOCK on accepted `cfd` so blocking SO_RCVTIMEO /
                 // SO_SNDTIMEO work cleanly inside the disposable worker.
-                match accept_with(listener.as_fd(), SocketFlags::CLOEXEC) {
+                match accept_with(listen_socket.as_fd(), SocketFlags::CLOEXEC) {
                     Ok(cfd) => {
                         stats.accepted_connections += 1;
-                        match fork_process() {
-                            Ok(ForkResult::Child) => {
-                                unlink_guard.disarm();
-                                drop(listener);
+                        // `cfd` moves into the closure, so `fork_process` closes the parent's copy
+                        // on both success and failure.
+                        let forked = fork_process(|| {
+                            unlink_guard.disarm();
+                            drop(listener.take());
+                            if let Some(signal_fd) = signal_fd.take() {
                                 signal_fd.close_without_restoring_mask();
-                                if reset_signals_for_worker().is_err() {
-                                    exit_immediately(126);
-                                }
-                                let code =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        handler.handle_connection(cfd)
-                                    }))
-                                    .unwrap_or(127);
-                                exit_immediately(code);
                             }
-                            Ok(ForkResult::Parent(pid)) => {
-                                drop(cfd);
-                                active_workers.push(ActiveWorker {
-                                    pid,
-                                    deadline: Instant::now() + opts.worker_timeout,
-                                    killed: false,
-                                });
+                            if reset_signals_for_worker().is_err() {
+                                return 126;
                             }
-                            Err(_) => {
-                                drop(cfd);
-                                break;
-                            }
+                            handler.handle_connection(cfd)
+                        });
+                        match forked {
+                            Ok(pid) => active_workers.push(ActiveWorker {
+                                pid,
+                                deadline: Instant::now() + opts.worker_timeout,
+                                killed: false,
+                            }),
+                            Err(_) => break,
                         }
                     }
                     Err(Errno::AGAIN | Errno::CONNABORTED | Errno::PROTO) => break,

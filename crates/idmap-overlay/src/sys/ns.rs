@@ -26,21 +26,15 @@ use rustix::thread::{
 const INITIAL_GETPW_BUF_LEN: usize = 1024;
 const MAX_GETPW_BUF_LEN: usize = 1024 * 1024;
 
-/// Typed result of [`fork_process`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ForkResult {
-    /// Returned in the parent process with the child's PID.
-    Parent(Pid),
-    /// Returned in the newly forked child process.
-    Child,
-}
-
-/// Forks the current process (`fork(2)`).
+/// Forks the current process (`fork(2)`), runs `child` in the new process, and returns the child's
+/// PID to the parent.
+///
+/// The child never returns from this call: it terminates via `_exit` with the code `child` returns,
+/// or `127` if `child` panics. It therefore never runs the destructors of the caller's frames, only
+/// those of values moved into `child`. The parent drops `child` without running it, whether or not
+/// the fork succeeds, so moving a descriptor into `child` closes the parent's copy.
 ///
 /// # Preconditions
-///
-/// The child branch must never unwind past the caller's `fork_process()` boundary (terminate via
-/// [`exit_immediately`]).
 ///
 /// The calling process must be single-threaded. This is checked first: `Errno::BUSY` is returned
 /// without forking unless `/proc/self/status` reports exactly one thread, and the call also fails
@@ -48,20 +42,31 @@ pub enum ForkResult {
 /// space through `clone(CLONE_VM)` without `CLONE_THREAD`, or a call from an async signal handler;
 /// callers must rule those out.
 #[allow(unsafe_code)]
-pub fn fork_process() -> io::Result<ForkResult> {
+pub fn fork_process(child: impl FnOnce() -> i32) -> io::Result<Pid> {
     ensure_single_threaded()?;
 
     // SAFETY: The check above found no other thread that could hold a lock (e.g. in the allocator)
     // or start a new thread before the fork. The caller rules out `CLONE_VM` tasks and signal
-    // handlers, and terminates the child via `_exit` without unwinding into parent frames.
+    // handlers. The child cannot return or unwind into the caller's frames: it always reaches
+    // `_exit` below.
     let raw = unsafe { libc::fork() };
     if raw < 0 {
-        Err(super::last_os_errno())
+        // Read `errno` first: dropping `child` may close descriptors and overwrite it.
+        let err = super::last_os_errno();
+        drop(child);
+        Err(err)
     } else if raw == 0 {
-        Ok(ForkResult::Child)
+        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(child)).unwrap_or_else(
+            |payload| {
+                // Dropping an arbitrary panic payload could itself panic and unwind past here.
+                std::mem::forget(payload);
+                127
+            },
+        );
+        exit_immediately(code)
     } else {
-        let pid = Pid::from_raw(raw).ok_or(Errno::IO)?;
-        Ok(ForkResult::Parent(pid))
+        drop(child);
+        Pid::from_raw(raw).ok_or(Errno::IO)
     }
 }
 
@@ -240,77 +245,76 @@ pub fn create_mapping_userns(uid_map_text: &str, gid_map_text: &str) -> io::Resu
     let (p2c_read, p2c_write) = pipe_with(PipeFlags::CLOEXEC)?;
     let (c2p_read, c2p_write) = pipe_with(PipeFlags::CLOEXEC)?;
 
-    match fork_process()? {
-        ForkResult::Child => {
-            if set_parent_process_death_signal(Some(Signal::KILL)).is_err() {
-                exit_immediately(12);
-            }
-            // Race check: parent may have died between fork() and PR_SET_PDEATHSIG.
-            if getppid() != Some(parent_pid) {
-                exit_immediately(12);
-            }
+    // The child takes and closes the parent's pipe ends; its own ends are moved into the closure.
+    let mut parent_ends = Some((p2c_write, c2p_read));
 
-            drop(p2c_write);
-            drop(c2p_read);
-            close_all_fds_except(p2c_read.as_fd(), c2p_write.as_fd());
-
-            match unshare_user_ns() {
-                Ok(()) => {
-                    write_all_best_effort(&c2p_write, &0i32.to_le_bytes());
-                }
-                Err(e) => {
-                    write_all_best_effort(&c2p_write, &e.raw_os_error().to_le_bytes());
-                    exit_immediately(10);
-                }
-            }
-
-            // Wait for parent to write maps, open /proc/<pid>/ns/user, and close p2c_write.
-            let mut hold = [0u8; 1];
-            loop {
-                match io::read(&p2c_read, &mut hold) {
-                    Ok(0) | Ok(_) => break,
-                    Err(Errno::INTR) => continue,
-                    Err(_) => break,
-                }
-            }
-            exit_immediately(0);
+    let child_pid = fork_process(|| {
+        let (p2c_read, c2p_write) = (p2c_read, c2p_write);
+        if set_parent_process_death_signal(Some(Signal::KILL)).is_err() {
+            return 12;
         }
-        ForkResult::Parent(child_pid) => {
-            drop(p2c_read);
-            drop(c2p_write);
-
-            let guard = UserNsHelperGuard {
-                pid: child_pid,
-                p2c_write: Some(p2c_write),
-            };
-
-            let mut status_bytes = [0u8; 4];
-            let got = read_exact_or_eof(&c2p_read, &mut status_bytes)?;
-            drop(c2p_read);
-            if got != 4 {
-                return Err(Errno::IO);
-            }
-            let child_errno = i32::from_le_bytes(status_bytes);
-            if child_errno != 0 {
-                return Err(Errno::from_raw_os_error(child_errno));
-            }
-
-            let raw_pid = child_pid.as_raw_nonzero().get();
-            write_proc_map_single(&format!("/proc/{raw_pid}/uid_map"), uid_map_text)?;
-            write_proc_map_single(&format!("/proc/{raw_pid}/gid_map"), gid_map_text)?;
-
-            let ns_fd = openat(
-                CWD,
-                format!("/proc/{raw_pid}/ns/user"),
-                OFlags::RDONLY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-
-            // Release and reap helper child before returning the pinned userns FD.
-            drop(guard);
-            Ok(ns_fd)
+        // Race check: parent may have died between fork() and PR_SET_PDEATHSIG.
+        if getppid() != Some(parent_pid) {
+            return 12;
         }
+
+        drop(parent_ends.take());
+        close_all_fds_except(p2c_read.as_fd(), c2p_write.as_fd());
+
+        match unshare_user_ns() {
+            Ok(()) => {
+                write_all_best_effort(&c2p_write, &0i32.to_le_bytes());
+            }
+            Err(e) => {
+                write_all_best_effort(&c2p_write, &e.raw_os_error().to_le_bytes());
+                return 10;
+            }
+        }
+
+        // Wait for parent to write maps, open /proc/<pid>/ns/user, and close p2c_write.
+        let mut hold = [0u8; 1];
+        loop {
+            match io::read(&p2c_read, &mut hold) {
+                Ok(0) | Ok(_) => break,
+                Err(Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
+        0
+    })?;
+
+    // Always `Some` here: only the child, which never returns, takes the parent's ends.
+    let (p2c_write, c2p_read) = parent_ends.ok_or(Errno::BADF)?;
+    let guard = UserNsHelperGuard {
+        pid: child_pid,
+        p2c_write: Some(p2c_write),
+    };
+
+    let mut status_bytes = [0u8; 4];
+    let got = read_exact_or_eof(&c2p_read, &mut status_bytes)?;
+    drop(c2p_read);
+    if got != 4 {
+        return Err(Errno::IO);
     }
+    let child_errno = i32::from_le_bytes(status_bytes);
+    if child_errno != 0 {
+        return Err(Errno::from_raw_os_error(child_errno));
+    }
+
+    let raw_pid = child_pid.as_raw_nonzero().get();
+    write_proc_map_single(&format!("/proc/{raw_pid}/uid_map"), uid_map_text)?;
+    write_proc_map_single(&format!("/proc/{raw_pid}/gid_map"), gid_map_text)?;
+
+    let ns_fd = openat(
+        CWD,
+        format!("/proc/{raw_pid}/ns/user"),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+
+    // Release and reap helper child before returning the pinned userns FD.
+    drop(guard);
+    Ok(ns_fd)
 }
 
 /// Drops all supplementary groups (`setgroups(0, NULL)`).
@@ -547,16 +551,12 @@ Cpus_allowed_list:\t0-7
                 barrier.wait();
             });
             barrier.wait();
-            let result = fork_process();
-            if result == Ok(ForkResult::Child) {
-                // Never let a stray child continue running the test harness.
-                exit_immediately(127);
-            }
+            let result = fork_process(|| 0);
             barrier.wait();
             result
         });
 
-        if let Ok(ForkResult::Parent(pid)) = result {
+        if let Ok(pid) = result {
             let _ = waitpid(Some(pid), WaitOptions::empty());
         }
         assert_eq!(result, Err(Errno::BUSY));

@@ -13,7 +13,6 @@ use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -22,8 +21,8 @@ use idmap_overlay::client::ENV_SOCKET_PATH;
 use idmap_overlay::client::whiteout::WHITEOUT_MARKER_XATTR;
 use idmap_overlay::sys::mount::{UnmountFlags, make_mount_tree_private, unmount};
 use idmap_overlay::sys::ns::{
-    ForkResult, exit_immediately, fork_process, lookup_username_by_uid, set_dumpable, set_resgid,
-    set_resuid, unshare_mount_ns, unshare_user_ns,
+    exit_immediately, fork_process, lookup_username_by_uid, set_dumpable, set_resgid, set_resuid,
+    unshare_mount_ns, unshare_user_ns,
 };
 use idmap_overlay::sys::sock::{SockRecvError, recv_with_fds, set_socket_timeouts};
 use idmap_overlay::sys::systemd::SD_LISTEN_FDS_START;
@@ -454,96 +453,92 @@ fn verify_in_u2(cfg: &U2Checks<'_>) {
     let (c2p_r, c2p_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
 
     let parent_pid = getpid();
-    match fork_process().unwrap() {
-        ForkResult::Child => {
-            arm_child_pdeathsig(parent_pid);
-            let ok = catch_unwind(AssertUnwindSafe(|| {
-                drop((p2c_w, c2p_r));
-                unshare_user_ns().unwrap();
-                set_dumpable(true).unwrap();
-                write_byte(&c2p_w, b'R');
-                read_byte(&p2c_r);
-                drop((p2c_r, c2p_w));
+    let mut parent_ends = Some((p2c_w, c2p_r));
+    let pid = fork_process(|| {
+        arm_child_pdeathsig(parent_pid);
+        drop(parent_ends.take());
+        unshare_user_ns().unwrap();
+        set_dumpable(true).unwrap();
+        write_byte(&c2p_w, b'R');
+        read_byte(&p2c_r);
+        drop((p2c_r, c2p_w));
 
-                set_resgid(PauseGid(0)).unwrap();
-                set_resuid(PauseUid(0)).unwrap();
-                fchdir(&mfd).unwrap();
+        set_resgid(PauseGid(0)).unwrap();
+        set_resuid(PauseUid(0)).unwrap();
+        fchdir(&mfd).unwrap();
 
-                assert_lstat_uid_gid("U2 rootfile", "rootfile", 0, 0);
-                assert_lstat_uid_gid("U2 u1000file", "u1000file", 1000, 1000);
-                assert_lstat_uid_gid("U2 u1001file", "u1001file", 1001, 1001);
-                assert_lstat_uid_gid("U2 u1000_g1001_file", "u1000_g1001_file", 1000, 1001);
-                assert_lstat_uid_gid("U2 l2file", "l2file", 1000, 1000);
-                if cfg.check_u65534 {
-                    assert_lstat_uid_gid("U2 u65534file", "u65534file", 65534, 65534);
-                }
-                assert_lstat_uid_gid("U2 host_uid0_file unmapped", "host_uid0_file", 65534, 65534);
-
-                // Unmapped host UID 0 file must be unwritable even by container root.
-                let denied = OpenOptions::new().append(true).open("host_uid0_file");
-                assert!(denied.is_err(), "host_uid0_file must not be writable in U2");
-
-                // Create and copy-up as container root (0:0).
-                write_str("created_by_0", "0\n");
-                assert_lstat_uid_gid("U2 created_by_0", "created_by_0", 0, 0);
-
-                {
-                    let mut f = OpenOptions::new().append(true).open("rootfile").unwrap();
-                    f.write_all(b"+0\n").unwrap();
-                }
-                assert_lstat_uid_gid("U2 copyup rootfile", "rootfile", 0, 0);
-
-                // Opaque directory: unlink lower file, rmdir, mkdir, confirm lower stays hidden.
-                fs::remove_file("opaqdir/hidden_lower").unwrap();
-                fs::remove_dir("opaqdir").unwrap();
-                fs::create_dir("opaqdir").unwrap();
-                assert_eq!(
-                    lstat("opaqdir/hidden_lower").unwrap_err(),
-                    Errno::NOENT,
-                    "opaque dir must hide lower file"
-                );
-                write_str("opaqdir/fresh_upper", "new\n");
-                assert_lstat_uid_gid("U2 opaqdir/fresh_upper", "opaqdir/fresh_upper", 0, 0);
-
-                // Drop to container test_uid:test_gid for non-root write/copy-up/whiteout checks.
-                set_resgid(PauseGid(cfg.test_gid)).unwrap();
-                set_resuid(PauseUid(cfg.test_uid)).unwrap();
-
-                if cfg.do_asym_check {
-                    let mut f = OpenOptions::new()
-                        .append(true)
-                        .open("u1000_g1001_file")
-                        .unwrap();
-                    f.write_all(b"+a\n").unwrap();
-                    assert_lstat_uid_gid("U2 copyup asym", "u1000_g1001_file", 1000, 1001);
-                } else if cfg.do_copyup_1001 {
-                    write_str("wdir/new_by_1001", "1001\n");
-                    assert_lstat_uid_gid("U2 new_by_1001", "wdir/new_by_1001", 1001, 1001);
-
-                    let mut f = OpenOptions::new().append(true).open("u1001file").unwrap();
-                    f.write_all(b"+c\n").unwrap();
-                    assert_lstat_uid_gid("U2 copyup u1001file", "u1001file", 1001, 1001);
-
-                    fs::remove_file("wdir/todel").unwrap();
-                }
-
-                drop(mfd);
-            }))
-            .is_ok();
-            exit_immediately(if ok { 0 } else { 101 });
+        assert_lstat_uid_gid("U2 rootfile", "rootfile", 0, 0);
+        assert_lstat_uid_gid("U2 u1000file", "u1000file", 1000, 1000);
+        assert_lstat_uid_gid("U2 u1001file", "u1001file", 1001, 1001);
+        assert_lstat_uid_gid("U2 u1000_g1001_file", "u1000_g1001_file", 1000, 1001);
+        assert_lstat_uid_gid("U2 l2file", "l2file", 1000, 1000);
+        if cfg.check_u65534 {
+            assert_lstat_uid_gid("U2 u65534file", "u65534file", 65534, 65534);
         }
-        ForkResult::Parent(pid) => {
-            let guard = ChildGuard::new(pid);
-            drop((mfd, p2c_r, c2p_w));
-            read_byte(&c2p_r);
-            let raw_pid = guard.pid().as_raw_nonzero().get();
-            write_str(format!("/proc/{raw_pid}/uid_map"), cfg.u2_umap);
-            write_str(format!("/proc/{raw_pid}/gid_map"), cfg.u2_gmap);
-            write_byte(&p2c_w, b'G');
-            drop((p2c_w, c2p_r));
-            assert_eq!(guard.wait(), 0, "U2 verification failed for {}", cfg.merged);
+        assert_lstat_uid_gid("U2 host_uid0_file unmapped", "host_uid0_file", 65534, 65534);
+
+        // Unmapped host UID 0 file must be unwritable even by container root.
+        let denied = OpenOptions::new().append(true).open("host_uid0_file");
+        assert!(denied.is_err(), "host_uid0_file must not be writable in U2");
+
+        // Create and copy-up as container root (0:0).
+        write_str("created_by_0", "0\n");
+        assert_lstat_uid_gid("U2 created_by_0", "created_by_0", 0, 0);
+
+        {
+            let mut f = OpenOptions::new().append(true).open("rootfile").unwrap();
+            f.write_all(b"+0\n").unwrap();
         }
-    }
+        assert_lstat_uid_gid("U2 copyup rootfile", "rootfile", 0, 0);
+
+        // Opaque directory: unlink lower file, rmdir, mkdir, confirm lower stays hidden.
+        fs::remove_file("opaqdir/hidden_lower").unwrap();
+        fs::remove_dir("opaqdir").unwrap();
+        fs::create_dir("opaqdir").unwrap();
+        assert_eq!(
+            lstat("opaqdir/hidden_lower").unwrap_err(),
+            Errno::NOENT,
+            "opaque dir must hide lower file"
+        );
+        write_str("opaqdir/fresh_upper", "new\n");
+        assert_lstat_uid_gid("U2 opaqdir/fresh_upper", "opaqdir/fresh_upper", 0, 0);
+
+        // Drop to container test_uid:test_gid for non-root write/copy-up/whiteout checks.
+        set_resgid(PauseGid(cfg.test_gid)).unwrap();
+        set_resuid(PauseUid(cfg.test_uid)).unwrap();
+
+        if cfg.do_asym_check {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open("u1000_g1001_file")
+                .unwrap();
+            f.write_all(b"+a\n").unwrap();
+            assert_lstat_uid_gid("U2 copyup asym", "u1000_g1001_file", 1000, 1001);
+        } else if cfg.do_copyup_1001 {
+            write_str("wdir/new_by_1001", "1001\n");
+            assert_lstat_uid_gid("U2 new_by_1001", "wdir/new_by_1001", 1001, 1001);
+
+            let mut f = OpenOptions::new().append(true).open("u1001file").unwrap();
+            f.write_all(b"+c\n").unwrap();
+            assert_lstat_uid_gid("U2 copyup u1001file", "u1001file", 1001, 1001);
+
+            fs::remove_file("wdir/todel").unwrap();
+        }
+
+        drop(mfd);
+        0
+    })
+    .unwrap();
+
+    let guard = ChildGuard::new(pid);
+    let (p2c_w, c2p_r) = parent_ends.unwrap();
+    read_byte(&c2p_r);
+    let raw_pid = guard.pid().as_raw_nonzero().get();
+    write_str(format!("/proc/{raw_pid}/uid_map"), cfg.u2_umap);
+    write_str(format!("/proc/{raw_pid}/gid_map"), cfg.u2_gmap);
+    write_byte(&p2c_w, b'G');
+    drop((p2c_w, c2p_r));
+    assert_eq!(guard.wait(), 0, "U2 verification failed for {}", cfg.merged);
 }
 
 /// Unmounts `merged` after `verify_in_u2`, tolerating only a short-lived `EBUSY`.
@@ -577,57 +572,50 @@ fn run_in_u1(u1_umap: &str, u1_gmap: &str, f: impl FnOnce()) {
     let (c2p_r, c2p_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
     let parent_pid = getpid();
 
-    match fork_process().unwrap() {
-        ForkResult::Child => {
-            arm_child_pdeathsig(parent_pid);
-            let ok = catch_unwind(AssertUnwindSafe(|| {
-                drop((p2c_w, c2p_r));
-                unshare_user_ns().unwrap();
-                unshare_mount_ns().unwrap();
-                write_byte(&c2p_w, b'R');
-                read_byte(&p2c_r);
-                drop((p2c_r, c2p_w));
+    let mut parent_ends = Some((p2c_w, c2p_r));
+    let pid = fork_process(|| {
+        arm_child_pdeathsig(parent_pid);
+        drop(parent_ends.take());
+        unshare_user_ns().unwrap();
+        unshare_mount_ns().unwrap();
+        write_byte(&c2p_w, b'R');
+        read_byte(&p2c_r);
+        drop((p2c_r, c2p_w));
 
-                set_resgid(PauseGid(0)).unwrap();
-                set_resuid(PauseUid(0)).unwrap();
-                set_dumpable(true).unwrap();
+        set_resgid(PauseGid(0)).unwrap();
+        set_resuid(PauseUid(0)).unwrap();
+        set_dumpable(true).unwrap();
 
-                f();
-            }))
-            .is_ok();
-            exit_immediately(if ok { 0 } else { 101 });
-        }
-        ForkResult::Parent(pid) => {
-            let guard = ChildGuard::new(pid);
-            drop((p2c_r, c2p_w));
-            read_byte(&c2p_r);
-            let raw_pid = guard.pid().as_raw_nonzero().get();
-            write_str(format!("/proc/{raw_pid}/uid_map"), u1_umap);
-            write_str(format!("/proc/{raw_pid}/gid_map"), u1_gmap);
-            write_byte(&p2c_w, b'G');
-            drop((p2c_w, c2p_r));
-            assert_eq!(guard.wait(), 0, "U1 test child failed");
-        }
-    }
+        f();
+        0
+    })
+    .unwrap();
+
+    let guard = ChildGuard::new(pid);
+    let (p2c_w, c2p_r) = parent_ends.unwrap();
+    read_byte(&c2p_r);
+    let raw_pid = guard.pid().as_raw_nonzero().get();
+    write_str(format!("/proc/{raw_pid}/uid_map"), u1_umap);
+    write_str(format!("/proc/{raw_pid}/gid_map"), u1_gmap);
+    write_byte(&p2c_w, b'G');
+    drop((p2c_w, c2p_r));
+    assert_eq!(guard.wait(), 0, "U1 test child failed");
 }
 
 fn spawn_daemon(args: &[&str]) -> DaemonGuard {
     let parent_pid = getpid();
-    match fork_process().unwrap() {
-        ForkResult::Child => {
-            arm_child_pdeathsig(parent_pid);
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let err = Command::new("/mnt/bin/idmap-overlayd")
-                    .args(args)
-                    .env_remove("LISTEN_PID")
-                    .env_remove("LISTEN_FDS")
-                    .exec();
-                eprintln!("exec idmap-overlayd failed: {err}");
-            }));
-            exit_immediately(127);
-        }
-        ForkResult::Parent(pid) => DaemonGuard::new(pid),
-    }
+    let pid = fork_process(|| {
+        arm_child_pdeathsig(parent_pid);
+        let err = Command::new("/mnt/bin/idmap-overlayd")
+            .args(args)
+            .env_remove("LISTEN_PID")
+            .env_remove("LISTEN_FDS")
+            .exec();
+        eprintln!("exec idmap-overlayd failed: {err}");
+        127
+    })
+    .unwrap();
+    DaemonGuard::new(pid)
 }
 
 /// Duplicates `fd` onto `SD_LISTEN_FDS_START` (FD `3`) with `FD_CLOEXEC` cleared so a child
@@ -672,35 +660,30 @@ fn spawn_systemd_activated_daemon(sock_path: &str) -> DaemonGuard {
     chmod(sock_path, Mode::from_raw_mode(0o666)).unwrap();
 
     let parent_pid = getpid();
-    match fork_process().unwrap() {
-        ForkResult::Child => {
-            arm_child_pdeathsig(parent_pid);
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                dup_to_listen_fd_start(&sd_fd).unwrap();
-                let my_pid = getpid().as_raw_nonzero().get().to_string();
-                let err = Command::new("/mnt/bin/idmap-overlayd")
-                    .args([
-                        "--allow-root",
-                        ALLOW_ROOT,
-                        "--priv-mp",
-                        "/mnt/run/priv_mp",
-                        "--subuid",
-                        "/mnt/etc/subuid",
-                        "--subgid",
-                        "/mnt/etc/subgid",
-                    ])
-                    .env("LISTEN_PID", my_pid)
-                    .env("LISTEN_FDS", "1")
-                    .exec();
-                eprintln!("exec systemd-activated idmap-overlayd failed: {err}");
-            }));
-            exit_immediately(127);
-        }
-        ForkResult::Parent(pid) => {
-            drop(sd_fd);
-            DaemonGuard::new(pid)
-        }
-    }
+    // `sd_fd` moves into the closure, so `fork_process` closes the parent's copy.
+    let pid = fork_process(move || {
+        arm_child_pdeathsig(parent_pid);
+        dup_to_listen_fd_start(&sd_fd).unwrap();
+        let my_pid = getpid().as_raw_nonzero().get().to_string();
+        let err = Command::new("/mnt/bin/idmap-overlayd")
+            .args([
+                "--allow-root",
+                ALLOW_ROOT,
+                "--priv-mp",
+                "/mnt/run/priv_mp",
+                "--subuid",
+                "/mnt/etc/subuid",
+                "--subgid",
+                "/mnt/etc/subgid",
+            ])
+            .env("LISTEN_PID", my_pid)
+            .env("LISTEN_FDS", "1")
+            .exec();
+        eprintln!("exec systemd-activated idmap-overlayd failed: {err}");
+        127
+    })
+    .unwrap();
+    DaemonGuard::new(pid)
 }
 
 fn run_all_u0_scenarios() {
@@ -1583,70 +1566,66 @@ fn main() {
     let (c2p_r, c2p_w) = pipe_with(PipeFlags::CLOEXEC).unwrap();
     let parent_pid = getpid();
 
-    match fork_process().unwrap() {
-        ForkResult::Child => {
-            arm_child_pdeathsig(parent_pid);
-            let ok = catch_unwind(AssertUnwindSafe(|| {
-                drop((p2c_w, c2p_r));
-                unshare_user_ns().unwrap();
-                unshare_mount_ns().unwrap();
-                write_byte(&c2p_w, b'R');
-                read_byte(&p2c_r);
-                drop((p2c_r, c2p_w));
+    let mut parent_ends = Some((p2c_w, c2p_r));
+    let pid = fork_process(|| {
+        arm_child_pdeathsig(parent_pid);
+        drop(parent_ends.take());
+        unshare_user_ns().unwrap();
+        unshare_mount_ns().unwrap();
+        write_byte(&c2p_w, b'R');
+        read_byte(&p2c_r);
+        drop((p2c_r, c2p_w));
 
-                run_all_u0_scenarios();
-            }))
-            .is_ok();
-            exit_immediately(if ok { 0 } else { 101 });
-        }
-        ForkResult::Parent(u0_pid) => {
-            let u0_guard = ChildGuard::new(u0_pid);
-            drop((p2c_r, c2p_w));
-            read_byte(&c2p_r);
-            let pid_s = u0_guard.pid().as_raw_nonzero().get().to_string();
+        run_all_u0_scenarios();
+        0
+    })
+    .unwrap();
 
-            let u_status = Command::new("newuidmap")
-                .args([
-                    &pid_s,
-                    "0",
-                    &env.host_uid.to_string(),
-                    "1",
-                    "1001",
-                    &env.sub_u_start.to_string(),
-                    "1",
-                    "165536",
-                    &(env.sub_u_start + 1).to_string(),
-                    "65535",
-                ])
-                .status()
-                .expect("run newuidmap");
-            assert!(u_status.success(), "newuidmap for U0 failed");
+    let u0_guard = ChildGuard::new(pid);
+    let (p2c_w, c2p_r) = parent_ends.unwrap();
+    read_byte(&c2p_r);
+    let pid_s = u0_guard.pid().as_raw_nonzero().get().to_string();
 
-            let g_status = Command::new("newgidmap")
-                .args([
-                    &pid_s,
-                    "0",
-                    &env.host_gid.to_string(),
-                    "1",
-                    "1001",
-                    &env.sub_g_start.to_string(),
-                    "1",
-                    "2002",
-                    &(env.sub_g_start + 1).to_string(),
-                    "1",
-                    "165536",
-                    &(env.sub_g_start + 2).to_string(),
-                    "65534",
-                ])
-                .status()
-                .expect("run newgidmap");
-            assert!(g_status.success(), "newgidmap for U0 failed");
+    let u_status = Command::new("newuidmap")
+        .args([
+            &pid_s,
+            "0",
+            &env.host_uid.to_string(),
+            "1",
+            "1001",
+            &env.sub_u_start.to_string(),
+            "1",
+            "165536",
+            &(env.sub_u_start + 1).to_string(),
+            "65535",
+        ])
+        .status()
+        .expect("run newuidmap");
+    assert!(u_status.success(), "newuidmap for U0 failed");
 
-            write_byte(&p2c_w, b'G');
-            drop((p2c_w, c2p_r));
+    let g_status = Command::new("newgidmap")
+        .args([
+            &pid_s,
+            "0",
+            &env.host_gid.to_string(),
+            "1",
+            "1001",
+            &env.sub_g_start.to_string(),
+            "1",
+            "2002",
+            &(env.sub_g_start + 1).to_string(),
+            "1",
+            "165536",
+            &(env.sub_g_start + 2).to_string(),
+            "65534",
+        ])
+        .status()
+        .expect("run newgidmap");
+    assert!(g_status.success(), "newgidmap for U0 failed");
 
-            assert_eq!(u0_guard.wait(), 0, "U0 E2E harness failed");
-            println!("namespace_e2e: all 13 3-level namespace E2E scenarios passed");
-        }
-    }
+    write_byte(&p2c_w, b'G');
+    drop((p2c_w, c2p_r));
+
+    assert_eq!(u0_guard.wait(), 0, "U0 E2E harness failed");
+    println!("namespace_e2e: all 13 3-level namespace E2E scenarios passed");
 }
