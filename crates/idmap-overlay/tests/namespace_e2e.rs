@@ -2094,9 +2094,11 @@ fn scenario_20_rejections_reveal_nothing_about_paths() {
         mkdir_owned(format!("{decoys}/{name}"), 0o755, 1001, 1001);
     }
 
-    let missing = "failed: No such file or directory (os error 2)";
-    let not_dir = "failed: Not a directory (os error 20)";
-    let is_link = "failed: Too many levels of symbolic links (os error 40)";
+    // Formatted and escaped as in the log. The number and text depend on the platform.
+    let failed = |errno: Errno| format!("failed: {errno}").escape_default().to_string();
+    let missing = failed(Errno::NOENT);
+    let not_dir = failed(Errno::NOTDIR);
+    let is_link = failed(Errno::LOOP);
 
     // Each layer is the common parent directory of the request at the same time.
     let opening = |name: &str, error: &str| {
@@ -2105,9 +2107,9 @@ fn scenario_20_rejections_reveal_nothing_about_paths() {
     };
     let expect_private = |root_owned: &str, existing: &str| {
         [
-            opening("missing", missing),
-            opening("file", not_dir),
-            opening("link", is_link),
+            opening("missing", &missing),
+            opening("file", &not_dir),
+            opening("link", &is_link),
             root_owned.to_owned(),
             existing.to_owned(),
         ]
@@ -2160,9 +2162,9 @@ fn scenario_20_rejections_reveal_nothing_about_paths() {
         let opening =
             |name: &str, error: &str| format!(r"openat2(base_fd, \'{name}\') for layer 0 {error}");
         for (name, logged_reason) in [
-            ("missing", opening("missing", missing)),
-            ("file", opening("file", not_dir)),
-            ("link", opening("link", is_link)),
+            ("missing", opening("missing", &missing)),
+            ("file", opening("file", &not_dir)),
+            ("link", opening("link", &is_link)),
             (
                 "root_owned",
                 "TOCTOU identity mismatch on backing layer 0".to_owned(),
