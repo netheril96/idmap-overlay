@@ -128,7 +128,7 @@ Before calling `fsopen("overlay")`, the worker adopts `(worker_uid, worker_gid)`
 
 ## 4. Linux 6.12 `A_setns` + `PR_SET_KEEPCAPS` Syscall Sequence
 
-Implemented across `crates/idmap-overlay/src/daemon/worker.rs` and `crates/idmap-overlay/src/backend/priv_mount_612.rs`:
+Implemented across `crates/idmap-overlay/src/daemon/worker/` and `crates/idmap-overlay/src/backend/priv_mount_612.rs`:
 
 ### Phase A — Validation & Idmap Attachment (in `init_user_ns`, forked disposable worker)
 
