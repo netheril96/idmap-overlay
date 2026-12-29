@@ -185,11 +185,25 @@ remove_root_owned_marker() {
     esac
 }
 
+# Succeeds if the spawned daemon is running.
+#
+# Only looks at background jobs of this shell. After the daemon has exited, its PID may be reused, and
+# `kill -0` would then succeed for an unrelated process, which cleanup would terminate as root.
+spawned_daemon_is_running() {
+    local pid
+    for pid in $(jobs -rp); do
+        if [[ "$pid" == "$SPAWNED_DAEMON_PID" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 cleanup() {
     local rc=$?
     set +e
     if [[ -n "$SPAWNED_DAEMON_PID" ]]; then
-        if kill -0 "$SPAWNED_DAEMON_PID" 2>/dev/null; then
+        if spawned_daemon_is_running; then
             kill -TERM "$SPAWNED_DAEMON_PID" 2>/dev/null || true
         fi
         wait "$SPAWNED_DAEMON_PID" 2>/dev/null || true
@@ -315,13 +329,13 @@ else
     SPAWNED_DAEMON_PID=$!
 
     for _ in $(seq 1 50); do
-        if spawned_socket_is_ready || ! kill -0 "$SPAWNED_DAEMON_PID" 2>/dev/null; then
+        if spawned_socket_is_ready || ! spawned_daemon_is_running; then
             break
         fi
         sleep 0.05
     done
     startup_error=""
-    if ! kill -0 "$SPAWNED_DAEMON_PID" 2>/dev/null; then
+    if ! spawned_daemon_is_running; then
         startup_error="exited during startup"
     elif ! spawned_socket_is_ready; then
         startup_error="did not start listening on $SOCK_PATH in time"
