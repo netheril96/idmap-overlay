@@ -21,7 +21,10 @@ use idmap_overlay::client::ENV_SOCKET_PATH;
 use idmap_overlay::client::whiteout::{
     LEGACY_WHITEOUT_MARKER_XATTR, whiteout_marker_value_for_fd, whiteout_marker_xattr_for_inode,
 };
-use idmap_overlay::sys::mount::{UnmountFlags, fstatfs_magic, make_mount_tree_private, unmount};
+use idmap_overlay::sys::mount::{
+    MountPropagationFlags, UnmountFlags, fstatfs_magic, make_mount_tree_private, mount_change,
+    unmount,
+};
 use idmap_overlay::sys::ns::{
     clear_all_caps, exit_immediately, fork_process, lookup_username_by_uid,
     lookup_username_by_uid_isolated, set_dumpable, set_resgid, set_resuid, unshare_mount_ns,
@@ -763,6 +766,10 @@ fn run_all_u0_scenarios() {
         Some(c"mode=0755"),
     )
     .unwrap();
+    // Match real systemd host backing mounts (e.g. `/` and `/ext`), which are `MS_SHARED`.
+    // `open_tree(OPEN_TREE_CLONE)` preserves `MS_SHARED` on the cloned tree, exercising
+    // `PrivMount612`'s propagation detachment before `pivot_root(".", ".")`.
+    mount_change("/mnt", MountPropagationFlags::SHARED).unwrap();
 
     mkdir_owned("/mnt/bin", 0o755, 0, 0);
     mkdir_owned("/mnt/run", 0o755, 0, 0);

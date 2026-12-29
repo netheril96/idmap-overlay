@@ -19,9 +19,9 @@ use rustix::io::Errno;
 
 use crate::backend::{LayerConfigBackend, MountError, WorkerPauseCreds};
 use crate::sys::mount::{
-    FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, UnmountFlags, fsconfig_create,
-    fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, make_mount_tree_private, move_mount,
-    read_fs_context_log, unmount,
+    FsMountFlags, FsOpenFlags, MountAttrFlags, MountPropagationFlags, MoveMountFlags, UnmountFlags,
+    fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen,
+    make_mount_tree_private, mount_change, move_mount, read_fs_context_log, unmount,
 };
 use crate::sys::ns;
 use crate::sys::openat2::{open_dir_opath, openat2_dir_beneath_raw};
@@ -167,6 +167,12 @@ impl LayerConfigBackend for PrivMount612 {
         // resolve outside it. This must precede `setns`: once we enter `U1` and unshare again, the
         // inherited mounts are `MNT_LOCKED` and `pivot_root` rejects them.
         ns::chdir(&self.priv_mp).map_err(|e| MountError::new("chdir(priv_mp)", e))?;
+        // `open_tree(OPEN_TREE_CLONE)` preserves `MS_SHARED` from shared host backing mounts
+        // (such as `/` and `/ext` under systemd). `make_mount_tree_private()` ran before
+        // `move_mount`, so detach this mount's propagation group before `pivot_root(".", ".")`
+        // (which rejects an `MS_SHARED` `new_root` / `put_old` with `EINVAL`).
+        mount_change(".", MountPropagationFlags::PRIVATE)
+            .map_err(|e| MountError::new("mount(priv_mp, MS_PRIVATE)", e))?;
         // `pivot_root(".", ".")` stacks the old root on top of the new one, so `umount2(".")`
         // resolves to the old root and detaches it.
         ns::pivot_root(".", ".").map_err(|e| MountError::new("pivot_root(priv_mp)", e))?;
