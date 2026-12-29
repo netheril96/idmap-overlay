@@ -20,6 +20,9 @@
 # symlink) while this script runs as root. Root therefore only writes to directories that the user
 # cannot write to, and everything in $USER_WORK is created and removed as the user. The one exception
 # is create_root_owned_dir.
+#
+# The user also controls the output of programs that run as them, and may have chosen some names in a
+# path. Such text could contain terminal escape sequences, so print it only with printf %q.
 
 set -euo pipefail
 
@@ -62,14 +65,14 @@ TARGET_GID="$(id -g -- "$TARGET_USER")"
 require_decimal "UID of '$TARGET_USER'" "$TARGET_UID"
 require_decimal "GID of '$TARGET_USER'" "$TARGET_GID"
 if [[ "$TARGET_UID" -eq 0 || "$TARGET_GID" -eq 0 ]]; then
-    echo "ERROR: target user '$TARGET_USER' must not be root or have root's group (GID 0) as primary group." >&2
+    printf "ERROR: target user %q must not be root or have root's group (GID 0) as primary group.\n" "$TARGET_USER" >&2
     exit 2
 fi
 
 TARGET_HOME="$(getent passwd -- "$TARGET_USER" | cut -d: -f6)"
 STORAGE_BASE="${2:-$TARGET_HOME}"
 if [[ ! -d "$STORAGE_BASE" ]]; then
-    echo "ERROR: storage-base-dir '$STORAGE_BASE' does not exist or is not a directory." >&2
+    printf 'ERROR: storage-base-dir %q does not exist or is not a directory.\n' "$STORAGE_BASE" >&2
     exit 2
 fi
 STORAGE_BASE="$(realpath -- "$STORAGE_BASE")"
@@ -119,13 +122,13 @@ require_root_owned_daemon_bin() {
     else
         read -r uid mode < <(stat -c '%u %a' -- "$resolved")
         if [[ "$uid" != 0 ]]; then
-            reason="$resolved is owned by UID $uid instead of root"
+            printf -v reason '%q is owned by UID %s instead of root' "$resolved" "$uid"
         elif [[ ! "$mode" =~ ^[0-7]{1,4}$ ]] || (((8#$mode & 8#022) != 0)); then
-            reason="$resolved is writable by group or others (mode $mode)"
+            printf -v reason '%q is writable by group or others (mode %s)' "$resolved" "$mode"
         fi
     fi
     if [[ -n "$reason" ]]; then
-        echo "ERROR: refusing to run idmap-overlayd binary '$DAEMON_BIN' as root: $reason." >&2
+        printf 'ERROR: refusing to run idmap-overlayd binary %q as root: %s.\n' "$DAEMON_BIN" "$reason" >&2
         echo "Install it with 'sudo install -m 0755 <built-binary> /usr/local/bin/idmap-overlayd', or test a running daemon with IDMAP_OVERLAY_SOCKET=/run/idmap-overlayd.sock." >&2
         exit 1
     fi
@@ -181,7 +184,7 @@ remove_root_owned_marker() {
     case "$err" in
         # The client did not set it, or could not because the user does not own a sticky STORAGE_BASE.
         *"No such attribute"* | *"Operation not permitted"*) ;;
-        *) echo "note: could not remove the harmless xattr '$ROOT_OWNED_MARKER' from '$STORAGE_BASE' (is setfattr installed?)" >&2 ;;
+        *) printf 'note: could not remove the harmless xattr %s from %q (is setfattr installed?)\n' "$ROOT_OWNED_MARKER" "$STORAGE_BASE" >&2 ;;
     esac
 }
 
@@ -268,7 +271,7 @@ create_root_owned_dir() {
             return 0
         fi
     done
-    echo "ERROR: could not create a root-owned directory in '$STORAGE_BASE': $err" >&2
+    printf 'ERROR: could not create a root-owned directory in %q: %q\n' "$STORAGE_BASE" "$err" >&2
     return 1
 }
 
@@ -285,7 +288,7 @@ STORAGE_CONF="${USER_WORK}/storage.conf"
 CONTAINERS_CONF="${USER_WORK}/containers.conf"
 if ! run_as_user mkdir -m 0755 -- "$USER_WORK"; then
     USER_WORK=""
-    echo "ERROR: '$TARGET_USER' cannot create a directory in storage-base-dir '$STORAGE_BASE'." >&2
+    printf 'ERROR: %q cannot create a directory in storage-base-dir %q.\n' "$TARGET_USER" "$STORAGE_BASE" >&2
     exit 1
 fi
 run_as_user mkdir -- "$USER_WORK"/{home,xdg_config,xdg_data,xdg_cache,tmp,graphroot,runroot}
@@ -308,13 +311,13 @@ spawned_socket_is_ready() {
 # 1. Resolve or spawn idmap-overlayd.
 if [[ -n "$SOCK_PATH" ]]; then
     if [[ ! -S "$SOCK_PATH" ]]; then
-        echo "ERROR: IDMAP_OVERLAY_SOCKET='$SOCK_PATH' is not an existing Unix socket." >&2
+        printf 'ERROR: IDMAP_OVERLAY_SOCKET=%q is not an existing Unix socket.\n' "$SOCK_PATH" >&2
         exit 1
     fi
-    echo "==> [1/6] Using live daemon socket: $SOCK_PATH"
+    printf '==> [1/6] Using live daemon socket: %q\n' "$SOCK_PATH"
 else
     SOCK_PATH="${DAEMON_WORK}/idmap-overlayd.sock"
-    echo "==> [1/6] Spawning temporary idmap-overlayd at $SOCK_PATH (allow-root=$STORAGE_BASE)"
+    printf '==> [1/6] Spawning temporary idmap-overlayd at %q (allow-root=%q)\n' "$SOCK_PATH" "$STORAGE_BASE"
     # The socket gets the daemon's group and mode 0660, so run the daemon with the target user's
     # primary group. This works even if the idmap-overlay group does not exist. UID 0 keeps all
     # capabilities, including CAP_KILL.
@@ -350,7 +353,8 @@ fi
 # Note backing filesystem properties (e.g. XFS grpid).
 FS_INFO="$(findmnt -no FSTYPE,OPTIONS -T "$STORAGE_BASE" || true)"
 HAS_GRPID=0
-echo "    Backing filesystem for ${STORAGE_BASE}: ${FS_INFO:-unknown}"
+# findmnt has already escaped control characters in FS_INFO.
+printf '    Backing filesystem for %q: %s\n' "$STORAGE_BASE" "${FS_INFO:-unknown}"
 if [[ "$FS_INFO" == *"grpid"* ]]; then
     HAS_GRPID=1
     echo "    NOTE: backing XFS mount has 'grpid' enabled; new files inherit parent dir GID."
@@ -508,7 +512,7 @@ write_as_user "${USER_WORK}/rootfs.tar" <"$ROOTFS_TAR"
 echo "==> [2/6] Verifying podman info (Supports shifting == true) & importing test image"
 INFO_JSON="$(run_as_user podman info --format '{{json .Store}}')"
 if [[ "$INFO_JSON" != *'"Supports shifting":"true"'* ]]; then
-    echo "ERROR: expected 'Supports shifting: true' in podman info, got: $INFO_JSON" >&2
+    printf "ERROR: expected 'Supports shifting: true' in podman info, got: %q\n" "$INFO_JSON" >&2
     exit 1
 fi
 run_as_user podman import "${USER_WORK}/rootfs.tar" idmap-smoke:v1 >/dev/null
@@ -535,7 +539,7 @@ for flag in "--userns=keep-id" "--userns=keep-id:uid=1000,gid=1000"; do
     echo "    Testing: podman run --network=none --rm ${flag}"
     OUT="$(run_as_user podman run --network=none --rm "${flag}" idmap-smoke:v1 /probe "${PROBE_WRITE_ARGS[@]}")"
     if [[ "$OUT" != *"SMOKE_PROBE_OK"* ]]; then
-        echo "ERROR: ${flag} probe failed: $OUT" >&2
+        printf 'ERROR: %s probe failed: %q\n' "$flag" "$OUT" >&2
         exit 1
     fi
 done
@@ -556,7 +560,7 @@ run_as_user podman rm smoke_commit >/dev/null
 
 OUT_V2="$(run_as_user podman run --network=none --rm --userns=keep-id idmap-smoke:v2 /probe verify)"
 if [[ "$OUT_V2" != *"SMOKE_PROBE_OK"* ]]; then
-    echo "ERROR: committed image v2 verify failed: $OUT_V2" >&2
+    printf 'ERROR: committed image v2 verify failed: %q\n' "$OUT_V2" >&2
     exit 1
 fi
 run_as_user podman save -o "${USER_WORK}/saved-v2.tar" idmap-smoke:v2
@@ -568,13 +572,12 @@ fi
 # Verify zero stale overlay/merged mounts remain in podman's mount namespace.
 STALE_MOUNTS="$(run_as_user podman unshare cat /proc/self/mountinfo | grep -F "${USER_WORK}/graphroot" | grep -E ' - overlay |/merged' || true)"
 if [[ -n "$STALE_MOUNTS" ]]; then
-    echo "ERROR: stale overlay mounts remained after podman --rm:" >&2
-    echo "$STALE_MOUNTS" >&2
+    printf 'ERROR: stale overlay mounts remained after podman --rm: %q\n' "$STALE_MOUNTS" >&2
     exit 1
 fi
 
 # 5. Negative security checks against live daemon inside peer's pause userns (podman unshare).
-echo "==> [5/6] Running negative security checks against daemon ($SOCK_PATH)"
+printf '==> [5/6] Running negative security checks against daemon (%q)\n' "$SOCK_PATH"
 SEC_TMP="${USER_WORK}/sec_layer"
 SEC_MNT="${USER_WORK}/sec_mnt"
 run_as_user mkdir -- "$SEC_TMP" "$SEC_MNT"
@@ -588,7 +591,7 @@ expect_eperm() {
     local rc=$?
     set -e
     if [[ "$rc" -ne 1 || "$err" != *"daemon rejected mount request (errno 1)"* ]]; then
-        echo "ERROR: negative check '${label}' expected exit 1 + errno 1 (EPERM), got rc=$rc err='$err'" >&2
+        printf "ERROR: negative check '%s' expected exit 1 + errno 1 (EPERM), got rc=%s err=%q\n" "$label" "$rc" "$err" >&2
         exit 1
     fi
     echo "    PASS (rejected EPERM): ${label}"
@@ -645,11 +648,11 @@ EOF
     run_as_user "${DAEMON_WORK}/stalled" "$SOCK_PATH"
     OUT_AFTER="$(run_as_user podman run --network=none --rm --userns=keep-id idmap-smoke:v2 /probe verify)"
     if [[ "$OUT_AFTER" != *"SMOKE_PROBE_OK"* ]]; then
-        echo "ERROR: mount after stalled-client timeout failed: $OUT_AFTER" >&2
+        printf 'ERROR: mount after stalled-client timeout failed: %q\n' "$OUT_AFTER" >&2
         exit 1
     fi
 else
     echo "==> [6/6] Skipping stalled-client watchdog check against live systemd daemon (avoids waiting 10s)"
 fi
 
-echo "ALL ROOT SMOKE CHECKS PASSED for user '${TARGET_USER}' under '${STORAGE_BASE}'."
+printf 'ALL ROOT SMOKE CHECKS PASSED for user %q under %q.\n' "$TARGET_USER" "$STORAGE_BASE"
