@@ -76,6 +76,9 @@ RestrictAddressFamilies=AF_UNIX
 # 1 supervisor + 2 processes (worker and helper) for each of up to 256 --max-workers, plus margin.
 TasksMax=520
 MemoryMax=128M
+# If the OOM killer kills a worker or its helper, only that request fails, instead of systemd
+# stopping the whole service. If it kills the supervisor itself, Restart=on-failure still applies.
+OOMPolicy=continue
 LogRateLimitIntervalSec=10s
 LogRateLimitBurst=100
 
