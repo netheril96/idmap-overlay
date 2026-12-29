@@ -940,7 +940,8 @@ mod tests {
         assert!(open(std::slice::from_ref(&file_not_dir)).is_err());
         assert!(open(&[tmp.path().join("missing")]).is_err());
 
-        // Ensure temp dir itself is traversable (TempDir defaults to 0700 on Linux).
+        // `TempDir` creates the directory with mode `0777 & !umask`. Under a umask of 0077 it would not
+        // be traversable, and under 0002 the group could write to it. Either would fail the check.
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
 
         // priv_mp with 0755 under 0755 parent passes.

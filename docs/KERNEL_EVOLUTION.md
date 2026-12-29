@@ -142,8 +142,9 @@ Because `client/whiteout.rs` normalizes lower layers into **native kernel `overl
    sudo rm -f /etc/sysusers.d/idmap-overlayd.conf
    sudo groupdel idmap-overlay
    ```
-4. Remove the installed binaries:
+4. Remove the installed binaries and documentation:
    ```bash
    sudo rm -f /usr/local/bin/idmap-overlayd /usr/local/bin/idmap-overlay-client
+   sudo rm -rf /usr/local/share/doc/idmap-overlay
    ```
 5. (Optional) Existing `user.idmap-overlay.wh-v1.<inode>` xattrs on the parent directories of layer roots (and `user.idmap-overlay.wh-v1` on layer roots last mounted by an older version) are benign `user.*` xattrs ignored by `overlayfs` and `containers/storage` and disappear naturally as old image layers are pruned.
